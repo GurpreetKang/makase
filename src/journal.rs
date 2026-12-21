@@ -40,7 +40,15 @@ pub struct Entry {
 #[serde(tag = "record", rename_all = "snake_case")]
 enum Record {
     Applied(Entry),
-    Undone { id: String },
+    Undone {
+        id: String,
+    },
+    /// An undo that stopped halfway. The first `left` entries of the change's
+    /// list are still to be undone. A release before 0.4.3 skips this record.
+    PartUndone {
+        id: String,
+        left: usize,
+    },
 }
 
 fn append(paths: &Paths, record: &Record) -> Result<(), String> {
@@ -58,7 +66,12 @@ pub fn record_undone(paths: &Paths, id: &str) -> Result<(), String> {
     append(paths, &Record::Undone { id: id.into() })
 }
 
-/// The most recent change that has not been undone yet.
+pub fn record_part_undone(paths: &Paths, id: &str, left: usize) -> Result<(), String> {
+    append(paths, &Record::PartUndone { id: id.into(), left })
+}
+
+/// The most recent change that has not been undone yet, with what is left of
+/// it when an undo stopped halfway.
 pub fn last_change(paths: &Paths) -> Option<Entry> {
     let text = std::fs::read_to_string(paths.journal()).ok()?;
     let mut applied: Vec<Entry> = Vec::new();
@@ -67,6 +80,11 @@ pub fn last_change(paths: &Paths) -> Option<Entry> {
         match serde_json::from_str::<Record>(line) {
             Ok(Record::Applied(e)) => applied.push(e),
             Ok(Record::Undone { id }) => applied.retain(|e| e.id != id),
+            Ok(Record::PartUndone { id, left }) => {
+                for entry in applied.iter_mut().filter(|e| e.id == id) {
+                    entry.undo.truncate(left);
+                }
+            }
             Err(_) => {}
         }
     }

@@ -1,7 +1,9 @@
 //! Carries out a plan and records how to reverse it.
 
 use crate::action::Action;
+use crate::files;
 use crate::journal::{self, Entry, Undo};
+use crate::lua;
 use crate::plan::{Plan, Step};
 use crate::policy::{self, Revert, Rule};
 use crate::renames::Rename;
@@ -103,96 +105,77 @@ fn config_errors(sys: &dyn System) -> Option<String> {
     }
 }
 
-/// Index of a trailing top-level `return`, if the file ends with one.
-///
-/// Lua allows nothing after `return` in a block, so a new line appended
-/// after it makes the whole file fail to parse. Only a `return` at column
-/// 0 with nothing but blank or comment lines after it counts: an indented
-/// one belongs to some inner block, and anything else after it means the
-/// file was already not ending in a plain return.
-fn trailing_return(lines: &[&str]) -> Option<usize> {
-    let mut i = lines.len();
-    while i > 0 {
-        let line = lines[i - 1];
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("--") {
-            i -= 1;
-            continue;
-        }
-        let rest = line.strip_prefix("return")?;
-        // `returning = 1` is an assignment, not a return.
-        return match rest.chars().next() {
-            None => Some(i - 1),
-            Some(c) if c.is_whitespace() || matches!(c, ';' | '(' | '{' | '"' | '\'') => Some(i - 1),
-            _ => None,
-        };
-    }
-    None
-}
-
 /// `text` with the line ending in `marker` swapped for `line`, or with
-/// `line` added if no line has the marker: at the end, unless the file
-/// ends in a top-level `return`, in which case just before it. Returns
-/// the old line.
-fn swap_line(text: &str, marker: &str, line: Option<&str>) -> (String, Option<String>) {
-    let lines: Vec<&str> = text.lines().collect();
-    // Where a brand-new line goes, when there is no marked line to swap.
-    let insert_at = match line {
-        Some(_) if !lines.iter().any(|l| l.trim_end().ends_with(marker)) => trailing_return(&lines),
-        _ => None,
-    };
-    let mut old = None;
-    let mut out = String::with_capacity(text.len() + 80);
-    for (n, current) in lines.iter().enumerate() {
-        if insert_at == Some(n) {
-            out.push_str(line.unwrap());
-            out.push('\n');
+/// `line` added if no line has the marker. A new line goes at the end, or in
+/// front of the `return` a file ends with. Returns the old line. Everything
+/// else in the file stays as it is, to the byte.
+fn swap_line(text: &str, marker: &str, line: Option<&str>) -> Result<(String, Option<String>), String> {
+    let mut start = 0;
+    for current in text.split_inclusive('\n') {
+        let end = start + current.len();
+        if current.trim_end().ends_with(marker) {
+            let old = current.trim_end_matches(['\r', '\n']).to_string();
+            let new = line.map(|line| format!("{line}\n")).unwrap_or_default();
+            return Ok((format!("{}{new}{}", &text[..start], &text[end..]), Some(old)));
         }
-        if old.is_none() && current.trim_end().ends_with(marker) {
-            old = Some(current.to_string());
-            if let Some(line) = line {
-                out.push_str(line);
-                out.push('\n');
-            }
-        } else {
-            out.push_str(current);
-            out.push('\n');
-        }
+        start = end;
     }
-    if old.is_none() && insert_at.is_none() {
-        if let Some(line) = line {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    (out, old)
+    let Some(line) = line else { return Ok((text.to_string(), None)) };
+    let at = lua::room_for_a_line(text).ok_or("it has a Lua error in it already, so Makase left it alone")?;
+    let (before, after) = text.split_at(at);
+    let gap = if before.is_empty() || before.ends_with('\n') { "" } else { "\n" };
+    Ok((format!("{before}{gap}{line}\n{after}"), None))
 }
 
-/// Writes lines into the user's Hyprland files and asks Hyprland whether it
-/// still likes its config. If not, every file goes back the way it was.
+/// Why `next` must not be kept: Lua could read the file before the change and
+/// cannot now. Hyprland has kept quiet about such a file, so Lua is asked. A
+/// file that was broken before the change is left to Hyprland's own check.
+fn broke_the_file(path: &Path, before: &lua::Verdict, sys: &dyn System) -> Option<String> {
+    match lua::check(path, sys) {
+        lua::Verdict::Broken(why) if *before == lua::Verdict::Loads => Some(why),
+        _ => None,
+    }
+}
+
+/// Writes lines into the user's Hyprland files, then asks Lua whether each
+/// file still loads and Hyprland whether it still likes its config. If not,
+/// every file goes back the way it was.
 fn edit_lines(edits: &[LineEdit], sys: &dyn System) -> Result<Vec<Undo>, String> {
     let mut originals: Vec<(&Path, String)> = Vec::new();
     let mut undo = Vec::new();
-    let put_back = |originals: &[(&Path, String)]| {
-        for (path, text) in originals.iter().rev() {
-            let _ = std::fs::write(path, text);
+    // Says so when a file could not be put back. The user has to know.
+    let put_back = |originals: &[(&Path, String)], why: String| {
+        let stuck: Vec<String> = originals
+            .iter()
+            .rev()
+            .filter_map(|(path, text)| files::replace(path, text).err().map(|e| format!("{} could not be put back: {e}", path.display())))
+            .collect();
+        if stuck.is_empty() {
+            why
+        } else {
+            format!("{why}. {}", stuck.join(". "))
         }
     };
     for edit in edits {
         let path = edit.path.as_path();
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(_) => {
-                put_back(&originals);
-                return Err(format!("{} is missing. Is this an Omarchy desktop?", path.display()));
-            }
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Err(put_back(&originals, format!("{} is missing. Is this an Omarchy desktop?", path.display())));
         };
-        let (next, old) = swap_line(&text, &edit.marker, edit.line.as_deref());
-        if let Err(e) = std::fs::write(path, next) {
-            put_back(&originals);
-            return Err(format!("could not write {}: {e}", path.display()));
+        let (next, old) = match swap_line(&text, &edit.marker, edit.line.as_deref()) {
+            Ok(swapped) => swapped,
+            Err(why) => return Err(put_back(&originals, format!("{}: {why}", path.display()))),
+        };
+        let before = lua::check(path, sys);
+        if let Err(e) = files::replace(path, &next) {
+            return Err(put_back(&originals, format!("could not write {}: {e}", path.display())));
         }
         originals.push((path, text));
+        if let Some(why) = broke_the_file(path, &before, sys) {
+            return Err(put_back(
+                &originals,
+                format!("Lua could not read {} with the change in it, so it was taken back out: {why}", path.display()),
+            ));
+        }
         undo.push(Undo::Line {
             path: edit.path.clone(),
             marker: edit.marker.clone(),
@@ -201,9 +184,9 @@ fn edit_lines(edits: &[LineEdit], sys: &dyn System) -> Result<Vec<Undo>, String>
     }
     reload_hyprland(sys);
     if let Some(errors) = config_errors(sys) {
-        put_back(&originals);
+        let why = put_back(&originals, format!("Hyprland rejected the change, so it was taken back out: {errors}"));
         reload_hyprland(sys);
-        return Err(format!("Hyprland rejected the change, so it was taken back out: {errors}"));
+        return Err(why);
     }
     Ok(undo)
 }
@@ -227,7 +210,7 @@ fn set_json(path: &Path, keys: &[String], value: Option<&serde_json::Value>) -> 
     };
     let mut out = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
     out.push('\n');
-    std::fs::write(path, out).map_err(|e| format!("could not write {name}: {e}"))?;
+    files::replace(path, &out).map_err(|e| format!("could not write {name}: {e}"))?;
     Ok(old)
 }
 
@@ -267,8 +250,15 @@ fn run_step(step: &Step, tag: &str, sys: &dyn System, paths: &Paths) -> Result<V
                     Ok(vec![Undo::Json { path, keys, value: old }])
                 }
                 Edit::Run { run, undo } => {
-                    for argv in &run {
-                        omarchy(sys, argv)?;
+                    for (n, argv) in run.iter().enumerate() {
+                        let Err(why) = omarchy(sys, argv) else { continue };
+                        // An exact volume goes to 0 and then up. When only the
+                        // first half works, the old level is put back.
+                        return Err(match n {
+                            0 => why,
+                            _ if !undo.is_empty() && undo.iter().all(|argv| omarchy(sys, argv).is_ok()) => format!("{why}. The old value was put back"),
+                            _ => format!("{why}. The old value could not be put back"),
+                        });
                     }
                     if undo.is_empty() {
                         return Ok(vec![Undo::None]);
@@ -282,30 +272,47 @@ fn run_step(step: &Step, tag: &str, sys: &dyn System, paths: &Paths) -> Result<V
     }
 }
 
-/// Reverses changes, last one first. Returns whether any Hyprland file changed.
-fn roll_back(undo: &[Undo], sys: &dyn System) -> Result<bool, String> {
+/// How far undoing a list of changes got.
+struct RolledBack {
+    /// How many entries of the list, counted from its start, are still to be
+    /// undone. 0 when all went well.
+    left: usize,
+    result: Result<(), String>,
+}
+
+/// Reverses changes, last one first, and stops at the first that fails.
+fn roll_back(undo: &[Undo], sys: &dyn System) -> RolledBack {
     let mut touched_hyprland = false;
+    let mut left = undo.len();
+    let mut result = Ok(());
     for step in undo.iter().rev() {
-        match step {
-            Undo::None => {}
-            Undo::Run { argv } => {
-                omarchy(sys, argv)?;
-            }
-            Undo::Line { path, marker, line } => {
-                let text = std::fs::read_to_string(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
-                let (next, _) = swap_line(&text, marker, line.as_deref());
-                std::fs::write(path, next).map_err(|e| format!("could not write {}: {e}", path.display()))?;
-                touched_hyprland = true;
-            }
-            Undo::Json { path, keys, value } => {
-                set_json(path, keys, value.as_ref())?;
-            }
+        result = reverse(step, sys);
+        if result.is_err() {
+            break;
         }
+        touched_hyprland |= matches!(step, Undo::Line { .. });
+        left -= 1;
     }
     if touched_hyprland {
         reload_hyprland(sys);
     }
-    Ok(touched_hyprland)
+    RolledBack { left, result }
+}
+
+fn reverse(step: &Undo, sys: &dyn System) -> Result<(), String> {
+    match step {
+        Undo::None => Ok(()),
+        Undo::Run { argv } => omarchy(sys, argv).map(|_| ()),
+        Undo::Line { path, marker, line } => {
+            let text = std::fs::read_to_string(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+            let (next, _) = swap_line(&text, marker, line.as_deref()).map_err(|why| format!("{}: {why}", path.display()))?;
+            if next == text {
+                return Ok(());
+            }
+            files::replace(path, &next).map_err(|e| format!("could not write {}: {e}", path.display()))
+        }
+        Undo::Json { path, keys, value } => set_json(path, keys, value.as_ref()).map(|_| ()),
+    }
 }
 
 pub fn apply(plan: &Plan, sys: &dyn System, paths: &Paths) -> Result<Applied, String> {
@@ -316,8 +323,8 @@ pub fn apply(plan: &Plan, sys: &dyn System, paths: &Paths) -> Result<Applied, St
             // A plan lands whole or not at all.
             Err(why) if n == 0 => return Err(why),
             Err(why) => {
-                return Err(match roll_back(&undo, sys) {
-                    Ok(_) if undo.iter().all(|u| *u != Undo::None) => format!("{why}. The earlier steps were undone"),
+                return Err(match roll_back(&undo, sys).result {
+                    Ok(()) if undo.iter().all(|u| *u != Undo::None) => format!("{why}. The earlier steps were undone"),
                     _ => format!("{why}. Some earlier steps could not be undone"),
                 });
             }
@@ -347,7 +354,15 @@ pub fn undo(sys: &dyn System, paths: &Paths) -> Result<String, String> {
         journal::record_undone(paths, &entry.id)?;
         return Err(format!("\"{}\" has no automatic undo", entry.summary));
     }
-    roll_back(&entry.undo, sys)?;
+    let RolledBack { left, result } = roll_back(&entry.undo, sys);
+    if let Err(why) = result {
+        // What was undone stays undone. The next undo carries on from here,
+        // so a switch that was flipped back is not flipped a second time.
+        if left < entry.undo.len() {
+            journal::record_part_undone(paths, &entry.id, left)?;
+        }
+        return Err(why);
+    }
     journal::record_undone(paths, &entry.id)?;
     if entry.undo.contains(&Undo::None) {
         return Ok(format!("{}. One part of it has no automatic undo", entry.summary));
@@ -716,13 +731,13 @@ mod tests {
         // Nothing may follow `return` in Lua, so appending after it would
         // stop the whole file from parsing. Comments after it stay put.
         let text = "local animation = {}\nreturn animation\n-- the end\n\n";
-        let (next, old) = swap_line(text, "-- makase:set:x", Some("hl.config({}) -- makase:set:x"));
+        let (next, old) = swap_line(text, "-- makase:set:x", Some("hl.config({}) -- makase:set:x")).unwrap();
         assert_eq!(old, None);
         assert_eq!(next, "local animation = {}\nhl.config({}) -- makase:set:x\nreturn animation\n-- the end\n\n");
 
         // A bare return, and one returning a table, count too.
         for text in ["x = 1\nreturn\n", "x = 1\nreturn { a = 1 }\n"] {
-            let (next, _) = swap_line(text, "-- makase:set:x", Some("y = 2 -- makase:set:x"));
+            let (next, _) = swap_line(text, "-- makase:set:x", Some("y = 2 -- makase:set:x")).unwrap();
             assert!(next.starts_with("x = 1\ny = 2 -- makase:set:x\nreturn"), "{next}");
         }
     }
@@ -735,10 +750,8 @@ mod tests {
             "if x then\n  return\nend\n",
             // An assignment to a name starting with `return` is not one.
             "returning = 1\n",
-            // Code after the return: not a plain trailing return.
-            "return animation\nx = 1\n",
         ] {
-            let (next, old) = swap_line(text, "-- makase:set:x", Some("y = 2 -- makase:set:x"));
+            let (next, old) = swap_line(text, "-- makase:set:x", Some("y = 2 -- makase:set:x")).unwrap();
             assert_eq!(old, None);
             assert_eq!(next, format!("{text}y = 2 -- makase:set:x\n"), "{text}");
         }
@@ -747,12 +760,157 @@ mod tests {
     #[test]
     fn a_marked_line_before_a_return_is_swapped_in_place() {
         let text = "hl.config({ a = 1 }) -- makase:set:x\nreturn animation\n";
-        let (next, old) = swap_line(text, "-- makase:set:x", Some("hl.config({ a = 2 }) -- makase:set:x"));
+        let (next, old) = swap_line(text, "-- makase:set:x", Some("hl.config({ a = 2 }) -- makase:set:x")).unwrap();
         assert_eq!(old.as_deref(), Some("hl.config({ a = 1 }) -- makase:set:x"));
         assert_eq!(next, "hl.config({ a = 2 }) -- makase:set:x\nreturn animation\n");
 
         // Undoing it removes the line and leaves the return alone.
-        let (next, _) = swap_line(&next, "-- makase:set:x", None);
+        let (next, _) = swap_line(&next, "-- makase:set:x", None).unwrap();
         assert_eq!(next, "return animation\n");
+    }
+
+    #[test]
+    fn a_new_line_goes_before_a_return_that_spans_lines() {
+        let (sys, paths) = (FakeSystem::default(), temp_paths());
+        let look = paths.hypr_dir.join("looknfeel.lua");
+        let before = "local M = {}\nreturn {\n  a = 1,\n  b = function() return 2 end,\n}\n";
+        std::fs::write(&look, before).unwrap();
+        apply(&plan_45("k1", &[set("decoration.rounding", "8")], &sys, &paths), &sys, &paths).unwrap();
+        assert_eq!(
+            read(look.clone()),
+            before.replace("return {\n", "hl.config({ decoration = { rounding = 8 } }) -- makase:set:decoration.rounding\nreturn {\n")
+        );
+        undo(&sys, &paths).unwrap();
+        assert_eq!(read(look), before);
+    }
+
+    #[test]
+    fn the_rest_of_the_file_is_kept_to_the_byte() {
+        let text = "-- mine\r\nx = 1 -- makase:set:x\r\n\r\n-- no newline at the end";
+        let (next, old) = swap_line(text, "-- makase:set:x", Some("y -- makase:set:x")).unwrap();
+        assert_eq!(old.as_deref(), Some("x = 1 -- makase:set:x"));
+        assert_eq!(next, "-- mine\r\ny -- makase:set:x\n\r\n-- no newline at the end");
+        assert_eq!(swap_line(text, "-- makase:set:other", None).unwrap(), (text.to_string(), None));
+    }
+
+    #[test]
+    fn a_file_that_is_already_broken_is_left_alone() {
+        let (sys, paths) = (FakeSystem::default(), temp_paths());
+        let before = "o.bind(\"SUPER + X\", {\n";
+        std::fs::write(paths.bindings(), before).unwrap();
+        let err = apply(&plan_for("k2", bind_action(), &sys), &sys, &paths).err().unwrap();
+        assert!(err.contains("bindings.lua: it has a Lua error in it already"), "{err}");
+        assert_eq!(read(paths.bindings()), before);
+        assert!(!sys.ran("hyprctl reload"));
+    }
+
+    /// Answers like the machine underneath, except that Lua reads a file up
+    /// to the change and not after it.
+    struct LuaBreaksOn<'a>(&'a FakeSystem, &'a str);
+
+    impl System for LuaBreaksOn<'_> {
+        fn run(&self, program: &str, args: &[String]) -> std::io::Result<crate::system::Output> {
+            let out = self.0.run(program, args)?;
+            if program == "luac" && std::fs::read_to_string(args.last().unwrap()).unwrap().contains(self.1) {
+                return Ok(crate::system::Output {
+                    ok: false,
+                    stderr: "luac: looknfeel.lua:2: unexpected symbol\n".into(),
+                    ..Default::default()
+                });
+            }
+            Ok(out)
+        }
+    }
+
+    #[test]
+    fn a_change_that_lua_cannot_read_is_taken_back_out() {
+        let (fake, paths) = (FakeSystem::default(), temp_paths());
+        let look = paths.hypr_dir.join("looknfeel.lua");
+        std::fs::write(&look, "-- mine\n").unwrap();
+        let plan = plan_45("k3", &[set("decoration.rounding", "8")], &fake, &paths);
+        // Hyprland says nothing about it, as in issue 9.
+        let err = apply(&plan, &LuaBreaksOn(&fake, "rounding = 8"), &paths).err().unwrap();
+        assert!(err.contains("Lua could not read") && err.contains("unexpected symbol"), "{err}");
+        assert_eq!(read(look.clone()), "-- mine\n");
+        assert!(journal::last_change(&paths).is_none());
+
+        // A file Lua could not read before either is left for Hyprland to judge.
+        std::fs::write(&look, "-- odd\n").unwrap();
+        apply(&plan, &LuaBreaksOn(&fake, "-- odd"), &paths).unwrap();
+        assert!(read(look).contains("rounding = 8"));
+    }
+
+    #[test]
+    fn a_setting_still_applies_where_no_lua_compiler_is_installed() {
+        let (sys, paths) = (FakeSystem::default(), temp_paths());
+        for name in ["luac", "luac5.5", "luac5.4", "luajit"] {
+            sys.missing(name);
+        }
+        std::fs::write(paths.bindings(), "-- mine\n").unwrap();
+        assert!(apply(&plan_for("k4", bind_action(), &sys), &sys, &paths).unwrap().undoable);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_written_stops_the_plan_and_puts_the_others_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let (sys, paths) = (FakeSystem::default(), temp_paths());
+        let (first, second) = (paths.bindings(), paths.hypr_dir.join("input.lua"));
+        std::fs::write(&first, "-- first\n").unwrap();
+        std::fs::write(&second, "-- second\n").unwrap();
+        std::fs::set_permissions(&second, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let edit = |path: &std::path::PathBuf| LineEdit {
+            path: path.clone(),
+            marker: "-- makase:k5".into(),
+            line: Some("x() -- makase:k5".into()),
+        };
+        let err = edit_lines(&[edit(&first), edit(&second)], &sys).unwrap_err();
+        assert!(err.contains("could not write") && err.contains("read-only"), "{err}");
+        assert_eq!((read(first), read(second)), ("-- first\n".into(), "-- second\n".into()));
+    }
+
+    #[test]
+    fn a_volume_that_only_goes_to_zero_is_put_back() {
+        let (sys, paths) = (FakeSystem::default(), temp_paths());
+        sys.reply("wpctl get-volume @DEFAULT_AUDIO_SINK@", "Volume: 0.65\n");
+        let plan = plan_45("l1", &[set("audio.volume", "40%")], &sys, &paths);
+        sys.fail("omarchy audio output volume +40", "no sink");
+        let err = apply(&plan, &sys, &paths).err().unwrap();
+        assert!(err.contains("no sink") && err.ends_with("The old value was put back"), "{err}");
+        assert_eq!(sys.calls.borrow().last().unwrap(), "omarchy audio output volume +65");
+        assert!(journal::last_change(&paths).is_none());
+
+        // Nothing changed when the first half fails, so nothing is put back.
+        let (sys, paths) = (FakeSystem::default(), temp_paths());
+        sys.reply("wpctl get-volume @DEFAULT_AUDIO_SINK@", "Volume: 0.65\n");
+        sys.fail("omarchy audio output volume -100", "no sink");
+        let err = apply(&plan_45("l2", &[set("audio.volume", "40%")], &sys, &paths), &sys, &paths).err().unwrap();
+        assert!(err.ends_with("no sink"), "{err}");
+        assert!(!sys.ran("omarchy audio output volume +65"));
+
+        // With the old level unknown, or the way back blocked too, it says so.
+        let (sys, paths) = (FakeSystem::default(), temp_paths());
+        sys.fail("omarchy audio output volume +40", "no sink");
+        let err = apply(&plan_45("l3", &[set("audio.volume", "40%")], &sys, &paths), &sys, &paths).err().unwrap();
+        assert!(err.ends_with("could not be put back"), "{err}");
+    }
+
+    #[test]
+    fn an_undo_that_stops_halfway_carries_on_from_there() {
+        let (sys, paths) = (FakeSystem::default(), temp_paths());
+        sys.reply("omarchy theme current", "Tokyo Night\n");
+        let plan = plan_45("m1", &[cmd("theme set nord"), cmd("toggle nightlight")], &sys, &paths);
+        apply(&plan, &sys, &paths).unwrap();
+        let toggles = |sys: &FakeSystem| sys.calls.borrow().iter().filter(|c| *c == "omarchy toggle nightlight").count();
+        sys.fail("omarchy theme set Tokyo Night", "busy");
+        for _ in 0..2 {
+            assert!(undo(&sys, &paths).unwrap_err().contains("busy"));
+            // Once to apply it and once to undo it, however often undo is tried.
+            assert_eq!(toggles(&sys), 2);
+        }
+        sys.reply("omarchy theme set Tokyo Night", "");
+        assert_eq!(undo(&sys, &paths).unwrap(), "Set the theme to nord\nToggle the night light");
+        assert_eq!(toggles(&sys), 2);
+        assert_eq!(undo(&sys, &paths).unwrap_err(), "there is nothing to undo");
     }
 }

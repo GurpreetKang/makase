@@ -140,6 +140,7 @@ pub mod fake {
     pub struct FakeSystem {
         pub calls: RefCell<Vec<String>>,
         replies: RefCell<Vec<(String, Output)>>,
+        missing: RefCell<Vec<String>>,
     }
 
     impl FakeSystem {
@@ -167,6 +168,12 @@ pub mod fake {
             self
         }
 
+        /// `program` is not installed, so it cannot be started.
+        pub fn missing(&self, program: &str) -> &Self {
+            self.missing.borrow_mut().push(program.to_string());
+            self
+        }
+
         pub fn ran(&self, line: &str) -> bool {
             self.calls.borrow().iter().any(|c| c == line)
         }
@@ -174,6 +181,9 @@ pub mod fake {
 
     impl System for FakeSystem {
         fn run(&self, program: &str, args: &[String]) -> io::Result<Output> {
+            if self.missing.borrow().iter().any(|name| name == program) {
+                return Err(io::ErrorKind::NotFound.into());
+            }
             let mut line = program.to_string();
             for a in args {
                 line.push(' ');

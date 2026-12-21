@@ -9,7 +9,7 @@ use crate::bind::SELF_PANEL;
 use crate::catalog::Catalog;
 use crate::plan::{self, Outcome};
 use crate::system::{open_private, private_dir, Paths, System};
-use crate::{apply, journal, model};
+use crate::{apply, files, journal, model};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::{IsTerminal, Write};
@@ -785,7 +785,7 @@ fn drop_keys(sys: &dyn System, paths: &Paths, keep: Option<&str>) -> Result<bool
     if text.ends_with('\n') && !out.is_empty() {
         out.push('\n');
     }
-    std::fs::write(&bindings, out).map_err(|e| format!("could not write {}: {e}", bindings.display()))?;
+    files::replace(&bindings, &out).map_err(|e| format!("could not write {}: {e}", bindings.display()))?;
     let _ = sys.run("hyprctl", &["reload".to_string()]);
     Ok(true)
 }

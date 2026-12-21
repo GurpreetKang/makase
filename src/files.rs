@@ -1,0 +1,127 @@
+//! Writing to files that belong to the user.
+//!
+//! Their contents are never written in place. A disk that fills up halfway
+//! through would leave a config file cut short, and the desktop reads these
+//! files as they change. The new text goes into a file beside the old one,
+//! and takes its name only once every byte is on the disk.
+
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+/// Puts `text` in the file at `path`. On an error the file is as it was.
+///
+/// A link is followed and the file behind it replaced, because many people
+/// keep their config in a dotfiles folder and link to it from `~/.config`.
+/// The file keeps its permissions.
+pub fn replace(path: &Path, text: &str) -> io::Result<()> {
+    let real = std::fs::canonicalize(path)?;
+    let meta = std::fs::metadata(&real)?;
+    // Renaming over a file asks nothing of the file itself, only of its
+    // folder. A file the user closed to writing is one they want left alone.
+    if meta.permissions().readonly() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the file is read-only"));
+    }
+    let fresh = beside(&real)?;
+    let written = write_new(&fresh, text, meta.permissions()).and_then(|()| std::fs::rename(&fresh, &real));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&fresh);
+    }
+    written
+}
+
+fn beside(real: &Path) -> io::Result<PathBuf> {
+    let name = real.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file"))?;
+    // Hidden, and not ending in `.lua` or `.json`, so nothing loads it.
+    let fresh = format!(".{}.makase-{}.new", name.to_string_lossy(), std::process::id());
+    Ok(real.with_file_name(fresh))
+}
+
+fn write_new(fresh: &Path, text: &str, permissions: std::fs::Permissions) -> io::Result<()> {
+    // Left by a process with this number that died halfway.
+    let _ = std::fs::remove_file(fresh);
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(fresh)?;
+    file.set_permissions(permissions)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::system::fake::temp_paths;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn the_text_is_replaced_and_the_permissions_stay() {
+        let dir = temp_paths().hypr_dir;
+        let file = dir.join("input.lua");
+        std::fs::write(&file, "old").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        replace(&file, "new text").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new text");
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o640);
+        assert_eq!(names(&dir), ["input.lua"], "nothing is left beside it");
+    }
+
+    #[test]
+    fn a_link_stays_a_link() {
+        let paths = temp_paths();
+        let (link, real) = (paths.hypr_dir.join("input.lua"), paths.home.join("dotfiles.lua"));
+        std::fs::write(&real, "old").unwrap();
+        symlink(&real, &link).unwrap();
+        replace(&link, "new").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "new");
+        assert_eq!(names(&paths.hypr_dir), ["input.lua"]);
+    }
+
+    #[test]
+    fn a_missing_or_read_only_file_is_an_error_and_is_left_alone() {
+        let dir = temp_paths().hypr_dir;
+        assert!(replace(&dir.join("gone.lua"), "x").is_err());
+        assert!(names(&dir).is_empty());
+        let file = dir.join("input.lua");
+        std::fs::write(&file, "old").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(replace(&file, "new").is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old");
+        assert_eq!(names(&dir), ["input.lua"]);
+    }
+
+    /// A full disk, by way of the limit a process can put on the size of the
+    /// files it writes. The limit counts for every thread, so the write runs
+    /// in a second copy of the test program, which runs this one test.
+    #[test]
+    fn a_write_cut_off_halfway_leaves_the_file_whole() {
+        const FILE: &str = "MAKASE_TEST_FULL_DISK";
+        if let Some(file) = std::env::var_os(FILE).map(PathBuf::from) {
+            assert!(replace(&file, &"y".repeat(9000)).is_err(), "the write should not fit");
+            return;
+        }
+        let dir = temp_paths().hypr_dir;
+        let file = dir.join("bindings.lua");
+        let before = "-- mine\n".repeat(500);
+        std::fs::write(&file, &before).unwrap();
+        // The limit is in blocks of 512 or 1,024 bytes, so 2 or 4 KB. SIGXFSZ
+        // is ignored, and the write then fails as it does on a full disk.
+        let out = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "trap '' XFSZ; ulimit -f 4; exec \"$0\" --exact files::tests::a_write_cut_off_halfway_leaves_the_file_whole",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .env(FILE, &file)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        assert_eq!(names(&dir), ["bindings.lua"]);
+    }
+}
