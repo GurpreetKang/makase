@@ -108,7 +108,7 @@ macro_rules! rule {
 use Tier::{Apply, Confirm};
 
 /// What a keybinding may open by name. `omarchy = "browser"` runs
-/// `omarchy launch browser`, so a launcher this Omarchy lacks is left out.
+/// `omarchy launch browser`, so the planner refuses a launcher this Omarchy lacks.
 pub const LAUNCHERS: &[&str] = &["browser", "terminal", "editor", "nautilus", "spotify", "signal", "1password"];
 pub const MENUS: &[&str] = &["root", "apps", "capture", "toggle", "hardware", "system", "background", "theme", "share"];
 pub const PANELS: &[&str] = &[
@@ -123,7 +123,7 @@ pub const PANELS: &[&str] = &[
 ];
 
 /// Every route, value and no-argument reply here was read off Omarchy 4.5.0.
-/// A rule for a route the installed Omarchy lacks is skipped at run time.
+/// The planner refuses a rule for a route the installed Omarchy lacks.
 pub static RULES: &[Rule] = &[
     // Look
     rule!(
@@ -459,6 +459,11 @@ pub fn is_id(word: &str) -> bool {
 
 fn menu_entry(route: &str) -> Option<&'static (&'static str, &'static str, bool)> {
     ROUTES.iter().find(|(name, _, _)| *name == route)
+}
+
+/// A menu entry as people find it, such as `Setup > Language`.
+pub fn menu_label(route: &str) -> Option<&'static str> {
+    menu_entry(route).map(|(_, label, _)| *label)
 }
 
 /// A rule's tier, raised for a menu entry that installs or removes something.

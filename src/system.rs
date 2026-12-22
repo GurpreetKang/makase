@@ -42,6 +42,10 @@ pub struct Paths {
     pub omarchy_state: PathBuf,
     /// Every folder of `.desktop` files, the user's own first.
     pub app_dirs: Vec<PathBuf>,
+    /// Where Omarchy's own menu file may be. The first that is there counts.
+    pub menus: Vec<PathBuf>,
+    /// The menu entries the user added.
+    pub user_menu: PathBuf,
 }
 
 impl Paths {
@@ -57,8 +61,13 @@ impl Paths {
         let mut app_dirs = vec![data.join("applications"), data.join("flatpak/exports/share/applications")];
         app_dirs.extend(shared.split(':').filter(|dir| !dir.is_empty()).map(|dir| PathBuf::from(dir).join("applications")));
         app_dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
+        let omarchy = std::env::var_os("OMARCHY_PATH").map(PathBuf::from).unwrap_or_else(|| "/usr/share/omarchy".into());
+        let menus = [omarchy, home.join(".local/share/omarchy")].map(|root| root.join("default/omarchy/omarchy-menu.jsonc"));
         Ok(Paths {
             app_dirs,
+            menus: menus.to_vec(),
+            // Omarchy looks for this one in `~/.config`, whatever XDG says.
+            user_menu: home.join(".config/omarchy/extensions/omarchy-menu.jsonc"),
             state_dir: state.join("makase"),
             hypr_dir: config.join("hypr"),
             omarchy_dir: config.join("omarchy"),
@@ -215,6 +224,8 @@ pub mod fake {
             omarchy_dir: root.join("omarchy"),
             omarchy_state: root.join("omarchy-state"),
             app_dirs: vec![root.join("applications")],
+            menus: vec![root.join("omarchy-menu.jsonc")],
+            user_menu: root.join("user-menu.jsonc"),
         };
         for dir in [&paths.home, &paths.state_dir, &paths.hypr_dir, &paths.omarchy_dir, &paths.omarchy_state] {
             std::fs::create_dir_all(dir).unwrap();

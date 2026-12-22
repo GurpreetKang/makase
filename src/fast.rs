@@ -63,8 +63,8 @@ pub fn enabled() -> bool {
 }
 
 /// `fast_path` for one machine. `has` says whether this Omarchy has a
-/// command, given its leading words, as it does for the grammar. A command
-/// the machine lacks is left to the model, whose grammar does not offer it.
+/// command, given its leading words. A command
+/// the machine lacks is left to the model, and the planner refuses it.
 pub fn for_machine(request: &str, lists: &Lists, has: &dyn Fn(&[&str]) -> bool) -> Option<Vec<Action>> {
     if !enabled() {
         return None;

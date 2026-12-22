@@ -235,8 +235,11 @@ fn run_step(step: &Step, tag: &str, sys: &dyn System, paths: &Paths) -> Result<V
         Action::Cmd { argv } => {
             let rule = policy::find(argv).ok_or("that command is no longer allowed")?;
             policy::check(rule, argv)?;
+            if step.runs.is_empty() {
+                return Err("that plan was not built on this machine".into());
+            }
             let undo = revert_for(rule, argv, step.renamed, sys, paths);
-            omarchy(sys, &step.renamed.map_or_else(|| argv.clone(), |r| r.to_new(argv)))?;
+            omarchy(sys, &step.runs)?;
             Ok(vec![undo])
         }
         Action::Bind { .. } | Action::Unbind { .. } => add_line(paths.bindings(), &step.detail, tag, sys),
@@ -912,5 +915,13 @@ mod tests {
         assert_eq!(undo(&sys, &paths).unwrap(), "Set the theme to nord\nToggle the night light");
         assert_eq!(toggles(&sys), 2);
         assert_eq!(undo(&sys, &paths).unwrap_err(), "there is nothing to undo");
+    }
+
+    #[test]
+    fn a_moved_menu_entry_is_opened_by_its_new_id() {
+        let (sys, paths) = (FakeSystem::default(), crate::menu::tests::with_menu(crate::menu::tests::MENU_4_6));
+        apply(&plan_46("n1", &[cmd("menu summon update.timezone")], &sys, &paths), &sys, &paths).unwrap();
+        assert!(sys.ran("omarchy menu summon setup.region.timezone"));
+        assert!(!sys.ran("omarchy menu summon update.timezone"));
     }
 }

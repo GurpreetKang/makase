@@ -14,6 +14,7 @@ mod hints;
 mod journal;
 mod lists;
 mod lua;
+mod menu;
 mod model;
 mod plan;
 mod policy;
@@ -123,10 +124,13 @@ fn main() {
     }
 }
 
-/// The grammar offers a command only if this Omarchy has it and Makase may
-/// run it. `wire` is the reply form the model writes.
-fn grammar_for(wire: u32, lists: &Lists, catalog: &Catalog) -> StaticGrammar {
-    StaticGrammar::of(wire, lists, &|prefix| catalog.supports(prefix))
+/// The grammar offers every command Makase knows, also one this Omarchy
+/// lacks. The planner then says that it is missing. Left out of the grammar,
+/// "turn off the touchpad" became the nearest command that was still there,
+/// which put the desktop in full screen. `wire` is the reply form the model
+/// writes.
+pub fn grammar_for(wire: u32, lists: &Lists) -> StaticGrammar {
+    StaticGrammar::of(wire, lists, &|_| true)
 }
 
 /// One request through the model and the planner. Returns the event that
@@ -271,7 +275,7 @@ fn ask(request: &str, sys: &dyn System) -> Result<(), String> {
     }
     let model = Model::open(Some(&paths))?;
     let loaded = Instant::now();
-    let (event, timing) = answer(request, &model, &lists, &grammar_for(model.wire_version(), &lists, &catalog), &catalog, sys)?;
+    let (event, timing) = answer(request, &model, &lists, &grammar_for(model.wire_version(), &lists), &catalog, sys)?;
     println!("{event}");
     if std::env::var_os("MAKASE_TIMING").is_some() {
         report_timing(&timing, kept, [started, listed, loaded, Instant::now()]);
@@ -328,7 +332,7 @@ fn grammar_for_this_machine(sys: &dyn System, wire: u32, request: &str) -> Resul
     let paths = Paths::from_env()?;
     let read = lists::read(sys, &paths, &Sources::from_env(&paths))?;
     let hints = Hints::from_request(&prompt::request(request));
-    print!("{}", grammar_for(wire, &read.lists, &read.catalog).for_request(&hints));
+    print!("{}", grammar_for(wire, &read.lists).for_request(&hints));
     Ok(())
 }
 

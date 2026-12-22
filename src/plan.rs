@@ -4,6 +4,7 @@
 use crate::action::{Action, BindTarget};
 use crate::bind;
 use crate::catalog::Catalog;
+use crate::menu;
 use crate::policy::{self, Arg, Rule, Tier};
 use crate::renames::Rename;
 use crate::settings;
@@ -27,6 +28,10 @@ pub struct Step {
     /// out each time the plan is built, never read back from a saved plan.
     #[serde(skip)]
     pub renamed: Option<&'static Rename>,
+    /// For a command, the words that run here. They are the action's own
+    /// unless this Omarchy renamed the command or moved the menu entry.
+    #[serde(skip)]
+    pub runs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -185,19 +190,35 @@ fn listing<'a>(cache: &'a mut Option<String>, sys: &dyn System) -> Result<&'a st
     Ok(cache.as_deref().unwrap_or(""))
 }
 
+/// A command that has been checked, in the words this Omarchy has for it.
+fn spelled_here(argv: &[String], catalog: &Catalog, paths: &Paths) -> Result<Vec<String>, String> {
+    if let [menu, summon, route] = argv {
+        if menu == "menu" && summon == "summon" {
+            let here = menu::entry_here(route, paths).ok_or_else(|| {
+                let label = policy::menu_label(route).unwrap_or(route);
+                format!("this Omarchy version has no menu entry {label}")
+            })?;
+            return Ok(words(&["menu", "summon", here.as_str()]));
+        }
+    }
+    Ok(catalog.modern(argv))
+}
+
 fn step(action: &Action, catalog: &Catalog, sys: &dyn System, paths: &Paths, bindings: &mut Option<String>) -> Result<Step, String> {
     match action {
         Action::Ask { .. } | Action::Handoff { .. } => Err("a question cannot be mixed with changes".into()),
         Action::Cmd { argv } => {
             let (argv, rule) = command(argv, catalog, paths)?;
+            let runs = spelled_here(&argv, catalog, paths)?;
             Ok(Step {
                 tier: policy::tier(rule, &argv),
                 summary: policy::summary(rule, &argv),
                 // The action keeps the words the rules know; the plan shows
                 // the command that will run.
-                detail: format!("omarchy {}", catalog.modern(&argv).join(" ")),
+                detail: format!("omarchy {}", runs.join(" ")),
                 replaces: None,
                 renamed: catalog.renamed(&argv),
+                runs,
                 action: Action::Cmd { argv },
             })
         }
@@ -227,7 +248,7 @@ fn step(action: &Action, catalog: &Catalog, sys: &dyn System, paths: &Paths, bin
             // The binding outlives this plan, so it names the command the way
             // this Omarchy does.
             let written = match &target {
-                BindTarget::Run(argv) => BindTarget::Run(catalog.modern(argv)),
+                BindTarget::Run(argv) => BindTarget::Run(spelled_here(argv, catalog, paths)?),
                 BindTarget::Omarchy(name) => match catalog.modern(&words(&["launch", name.as_str()])).as_slice() {
                     [_, new] => BindTarget::Omarchy(new.clone()),
                     _ => target.clone(),
@@ -240,6 +261,7 @@ fn step(action: &Action, catalog: &Catalog, sys: &dyn System, paths: &Paths, bin
                 detail: bind::render(&keys, &label, &written, replaces.is_some()),
                 replaces,
                 renamed: None,
+                runs: Vec::new(),
                 action: Action::Bind { keys, label, target },
             })
         }
@@ -252,6 +274,7 @@ fn step(action: &Action, catalog: &Catalog, sys: &dyn System, paths: &Paths, bin
                 detail: bind::render_unbind(&keys),
                 replaces: Some(replaces),
                 renamed: None,
+                runs: Vec::new(),
                 action: Action::Unbind { keys },
             })
         }
@@ -272,6 +295,7 @@ fn step(action: &Action, catalog: &Catalog, sys: &dyn System, paths: &Paths, bin
                 detail: change.detail,
                 replaces: None,
                 renamed: None,
+                runs: Vec::new(),
                 action: Action::Set {
                     key: setting.key.into(),
                     to: to.clone(),
@@ -286,6 +310,7 @@ fn step(action: &Action, catalog: &Catalog, sys: &dyn System, paths: &Paths, bin
                 detail: format!("o.launch_on_start({})", bind::lua_string(program)),
                 replaces: None,
                 renamed: None,
+                runs: Vec::new(),
                 action: action.clone(),
             })
         }
@@ -716,5 +741,29 @@ mod tests {
         assert!(valid_id("18a3f0c2"));
         assert!(!valid_id("../../etc/passwd"));
         assert!(!valid_id(""));
+    }
+
+    #[test]
+    fn a_menu_entry_opens_under_the_id_this_omarchy_has() {
+        use crate::menu::tests::{with_menu, MENU_4_5, MENU_4_6};
+        let sys = FakeSystem::default();
+        let ollama = cmd("menu summon install.ai.ollama");
+        for (menu, id) in [(MENU_4_5, "install.ai.ollama"), (MENU_4_6, "install.ai.cli.ollama")] {
+            let paths = with_menu(menu);
+            let p = plan_of(std::slice::from_ref(&ollama), &sys, &paths);
+            assert_eq!(p.detail, format!("omarchy menu summon {id}"));
+            // The rules know the entry by its old id, and it still installs something.
+            assert_eq!((p.summary.as_str(), p.tier), ("Menu: Install > AI > Ollama", Tier::Confirm));
+            assert_eq!(p.steps[0].action, ollama);
+
+            let key = Action::Bind {
+                keys: "SUPER + ALT + O".into(),
+                label: String::new(),
+                target: BindTarget::Run(vec!["menu".into(), "summon".into(), "install.ai.ollama".into()]),
+            };
+            assert!(plan_of(&[key], &sys, &paths).detail.contains(&format!("omarchy menu summon {id}")));
+        }
+        let err = build_on(OMARCHY_4_5, &[cmd("menu summon setup.monitors")], &sys, &with_menu(MENU_4_6)).unwrap_err();
+        assert_eq!(err, "this Omarchy version has no menu entry Setup > Monitors");
     }
 }
