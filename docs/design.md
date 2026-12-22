@@ -444,14 +444,14 @@ Measured on a Linux machine with the x86-64 builds, both held to four CPUs with 
 
 | Busy programs | 0.4.3 median | 0.4.3 worst | 0.4.2 |
 |---|---|---|---|
-| 0 | 27 ms | 34 ms | 27 ms |
-| 1 | 32 ms | 42 ms | not done in 40 s |
-| 2 | 45 ms | 78 ms | not done in 40 s |
-| 4 | 154 ms | 220 ms | not done in 40 s |
-| 8 | 229 ms | 331 ms | not done in 40 s |
-| 16 | 380 ms | 539 ms | not done in 40 s |
+| 0 | 27 ms | 58 ms | 27 ms |
+| 1 | 33 ms | 46 ms | not done in 40 s |
+| 2 | 45 ms | 59 ms | not done in 40 s |
+| 4 | 153 ms | 219 ms | not done in 40 s |
+| 8 | 227 ms | 323 ms | not done in 40 s |
+| 16 | 304 ms | 539 ms | not done in 40 s |
 
-With 8 such programs stopped and started 119 times during 300 requests, the slowest request took 376 ms and every reply was the same as on a quiet machine.
+With 8 such programs stopped and started 119 times during 300 requests, the slowest request took 334 ms and every reply was the same as on a quiet machine. In 40 runs where 8 of them started while Makase was loading or reading the prompt, the slowest run took 0.54 seconds from start to end.
 
 llama.cpp can repack 4-bit weights into a layout for the CPU's widest vector unit as it loads a model. The repacked copy is private memory on top of the mapped file, and it is made again on every start. The 0.4 model is 4-bit throughout, so the copy is as large as the file. Release builds leave it out. The numbers below are for the 0.4 model and six requests, and `tools/bench.py` printed them.
 
