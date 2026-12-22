@@ -21,7 +21,7 @@ A small model runs on your CPU, inside the `makase` binary. Your requests never 
 
 Early. The binary, the model and the training pipeline work and are tested. Version 0.2 ran end to end on one real Omarchy 4.5.0 laptop: install, download, plan, apply, undo and remove. The updates to 0.3.0, 0.3.1 and 0.3.2 ran on the same laptop. The aarch64 build runs on ARM Linux in CI and has not run on an ARM Omarchy desktop.
 
-0.4.0, 0.4.1 and 0.4.2 went out without an update on that laptop, which was offline on the day of all three releases. A build of 0.4.0 ran there earlier from a folder beside the installed release. Nobody has typed into its text box on a real desktop yet.
+0.4.0 to 0.4.3 went out without an update on that laptop, which was offline on the day of all four releases. A build of 0.4.0 ran there earlier from a folder beside the installed release. Nobody has typed into its text box on a real desktop yet.
 
 0.4.2 is a first try at Omarchy A, the port to Apple tablets and phones. It has run against a stand-in for the port and on no device. See [Omarchy A](#omarchy-a).
 
@@ -57,7 +57,7 @@ While it is open, the text box keeps one `makase session` process and writes eac
 Either way a request goes through five steps.
 
 1. Reads the machine's own lists: what `omarchy commands --all --json`, `omarchy theme list` and `omarchy font list` print. They come from a kept copy while nothing on disk has changed. See the next section.
-2. Builds a grammar from the allowlist, those lists and the request. A command this Omarchy lacks, or a theme that is not installed, is not in the grammar.
+2. Builds a grammar from the allowlist, those lists and the request. A theme that is not installed is not in the grammar. A command this Omarchy lacks is, and the planner refuses it by name. Through 0.4.2 it was left out, and "turn off the touchpad" on an Omarchy without that command became the nearest one that was there.
 3. Runs the model under that grammar. The reply is one to three short lines, one action each.
 4. Parses each line into an action and checks it against the allowlist again.
 5. Prints a plan. Nothing changes until `makase apply`.
@@ -89,14 +89,17 @@ The context holds 512 tokens where it held 4,096. A prompt of about 175 tokens a
 
 The box does not wait for Enter to ask. 150 ms after the last key it sends the text to the session as an ordinary request, and the plan appears under the text. The session only plans, so nothing on the desktop changes while you type.
 
-- Enter applies the plan on screen when three things hold: the plan is for the exact text in the box, it has been on screen for 400 ms, and it is not a change of the `confirm` tier, such as a keybinding or a shutdown. Otherwise that Enter leaves the plan on screen, and the next one applies it, as before.
+- Enter applies the plan on screen when three things hold: the plan is for the exact text in the box, it has been on screen for 400 ms, and it is not a change of the `confirm` tier, such as a keybinding or a shutdown. Otherwise that Enter leaves the plan on screen, and the next one applies it.
+- The 400 ms count for every plan, also one that Enter asked for and one that took the place of another because the desktop had changed.
+- A change of the `confirm` tier takes two presses at least 400 ms apart, so a double tap does not confirm it.
+- A held Enter counts once. The key repeats about 30 times a second, and through 0.4.2 the repeats could ask, confirm and apply in one go.
 - Any edit drops the plan on screen. A plan for other words than the box holds is never applied.
 - Enter while the answer is still on its way turns that request into the one Enter asked for. The box does not ask twice.
 - Text shorter than three characters and the undo phrasings are not sent ahead.
 - A request the typing has moved past is not stopped in the session. It runs to its end, 30 to 90 ms on the test laptop, and its answer is dropped by its number.
 - There is no preview without a session. When the box has fallen back to `makase ask`, Enter asks and a second Enter applies.
 
-`tools/check-plugin.py` reads the QML for these rules and fails if Enter can reach `apply` around them. The box with this in it loaded on the test laptop without an error, but nobody has typed into it there yet, because the laptop was locked during both trials.
+`tools/check-plugin.py` reads the QML for these rules and fails if Enter can reach `apply` around them. `tests/box/test_box.py` loads the real `Makase.qml` in Qt with stand-ins for the Quickshell parts, sends it key events and checks what it would run. The box with this in it loaded on the test laptop without an error, but nobody has typed into it there yet, because the laptop was locked during both trials.
 
 ### Requests that need no model
 
@@ -111,6 +114,20 @@ The rules lean towards leaving a request to the model, because a miss costs a fe
 - Any other wrong letter goes to the model. "tokyo light" is one letter from Tokyo Night and asks for something else. So do "rose pink" and "lost horizon".
 
 The action goes through the same planner and policy as a reply from the model. `MAKASE_FAST=off` sends every request to the model, which is how the model is scored by itself.
+
+### What the binary reads itself
+
+The model was trained on requests in lower case with few typing slips, and it copies numbers better than it adds them up. `src/request.rs` does three things around it.
+
+- A request in capitals, or With Every Word Capitalized, is read in lower case. A path or a web address keeps its case.
+- Two swapped letters are put back when that makes exactly one common word, so "the rihgt" is the right. Only words of five letters and more are looked at, never one the training requests use, part of a path, an address, a key chord or an installed theme or font. A missing or an extra letter is left to the model, because there one real name often becomes another. `train/words.py` writes the word list.
+- The time of a reminder comes from the request's own words: "an hour and 15 minutes", "2h30m", "half an hour", "a couple of hours". It has to be whole minutes, from 1 to 1,440. When two times are there and the model's number is neither, Makase asks.
+
+What a reply copies out of the request, such as a reminder's message or the name of a picture, is copied from what was typed and not from the version the model read.
+
+The grammar lets the model write a number that is out of range, and the planner refuses it with the range. With only the allowed numbers on offer, "volume 250" came back as 25%. A value that is one of a few numbers, such as a scaling step, is refused with the list when the request names another number.
+
+On 752 hand-written requests typed in capitals 0.4.2 missed 148 and this misses 8. On 474 of them with two letters swapped it was 95 and is 19. The requests as they were written give the same replies as before.
 
 ### Slash commands
 
@@ -262,7 +279,7 @@ Setup does three things. Run with `--auto`, it then gets the first request ready
 
 1. Links `~/.local/bin/makase` to `bin/makase` in the plugin folder, the script that starts the binary for this processor. A real file already at that path is left alone. So is a link that points anywhere but into the plugin folder, unless the user runs `makase setup --link`. Removal follows the same rule.
 2. Binds `SUPER + CTRL + M` to the text box through the same planner as any other keybinding, so a key that is taken is never replaced. This happens once. `~/.local/state/makase/setup-key` records it, and a key the user later removes stays removed.
-3. Downloads the model when the file in the data directory is missing or is not the one this build expects. Two models of the same design are the same size to the byte, so the size alone cannot tell an update from the model before it. Setup writes the model's SHA-256 to `makase.gguf.sha256` once it has checked the file, with the size and modification time the file had then. Later runs compare that stamp with the hash in the build. A model with no stamp, or one whose size or time no longer match its stamp, is hashed again before anything trusts it. A setup the user runs by hand hashes the file whatever the stamp says. `curl` writes to `makase.gguf.<hash>.part` and resumes a cut-off download. The hash in the name keeps the leftovers of one model from being continued with the bytes of another. `curl` may fetch what is left of the model's size and no more, over HTTPS only, and setup stops a download that grows past the size or runs longer than an hour. The binary checks the size and the SHA-256, then renames the file into place, so the old model stays whole until the new one is.
+3. Downloads the model when the file in the data directory is missing or is not the one this build expects. Two models of the same design are the same size to the byte, so the size alone cannot tell an update from the model before it. Setup writes the model's SHA-256 to `makase.gguf.sha256` once it has checked the file, with the size, the modification and change times and the inode the file had then. Later runs compare that stamp with the hash in the build. A model with no stamp, one that no longer matches its stamp, or one with a stamp from before 0.4.3 is hashed again before anything trusts it. So is one that other users could write to, or whose stamp or folder they could. The folder has to belong to the user and is closed to everyone else, and it may not be a link. The model, the download, the lock and the stamp have to be plain files of the user's. A setup the user runs by hand hashes the file whatever the stamp says. `curl` writes to `makase.gguf.<hash>.part` and resumes a cut-off download. The hash in the name keeps the leftovers of one model from being continued with the bytes of another. `curl` may fetch what is left of the model's size and no more, over HTTPS only, and setup stops a download that grows past the size or runs longer than an hour. The binary checks the size and the SHA-256, then renames the file into place, so the old model stays whole until the new one is.
 
 The address in `src/setup.rs` names one revision of the Hugging Face repository, so the file behind it cannot change. A release that ships a new model changes the address, the size and the hash, and the next setup run fetches it.
 
@@ -414,12 +431,14 @@ The `llama` feature needs cmake and a C++ compiler. It expects llama.cpp at `ven
 | Variable | Meaning |
 |---|---|
 | `MAKASE_MODEL` | Path to the GGUF file |
-| `MAKASE_THREADS` | CPU threads. Default is the number of physical cores, at most 8 |
+| `MAKASE_THREADS` | CPU threads. Without it each request takes the number of physical cores, at most 8, and fewer when other programs are using the CPUs. See below |
 | `MAKASE_TIMING` | Print token counts, timings and the peak memory of the process to stderr |
 | `MAKASE_KV` | `f16` or `q8`: how the context stores past tokens. For measuring the two side by side |
 | `MAKASE_FAST=off` | Send every request to the model, including the ones that only name a theme or font |
 | `MAKASE_CPU=native` | At build time, compile for this CPU instead of plain AVX2 on x86-64 or plain ARMv8-A on aarch64 |
 | `MAKASE_REPACK=on` | At build time, let llama.cpp repack 4-bit weights when it loads them. See below |
+
+The model's threads wait for each other by spinning. On a machine where every CPU has work, a waiting thread takes the CPU from the one it waits for. On 14 CPUs with a load of 29, a request at 8 threads took 17 to 29 seconds and one at a single thread took 0.1 s. So `src/threads.rs` counts the threads that want a CPU before each request and takes no more than are left. If one step still takes far too long, the shim moves the rest of the reply to one thread.
 
 llama.cpp can repack 4-bit weights into a layout for the CPU's widest vector unit as it loads a model. The repacked copy is private memory on top of the mapped file, and it is made again on every start. The 0.4 model is 4-bit throughout, so the copy is as large as the file. Release builds leave it out. The numbers below are for the 0.4 model and six requests, and `tools/bench.py` printed them.
 
@@ -445,21 +464,30 @@ src/lists.rs     the command, theme and font lists, kept between requests
 src/grammar.rs   the grammar the model decodes under
 src/settings.rs  the settings table: value shapes, ranges and where each one is stored
 src/routes.rs    the Omarchy menu entries Makase may open
+src/request.rs   capitals, swapped letters, the time of a reminder and numbers that do not exist
+src/words.txt    the words the typing repair knows
 src/hints.rs     the words, web addresses and file names a reply may copy from the request
 src/prompt.rs    the prompt, in the exact form the model was trained on
 src/wire.rs      the model's reply formats, JSON and compact
 src/talk.rs      the questions and reasons a reply may hold
 src/model.rs     loads the model and caches the evaluated prompt
+src/threads.rs   how many threads a request gets
 src/session.rs   `makase session`: the process the text box keeps while it is open
 src/fast.rs      requests that name a theme or font and need no model
 shim/            the only C++: a small wrapper over llama.cpp
 src/plan.rs      action in, readable plan or refusal out
 src/bind.rs      keybinding checks and the Lua line
 src/apply.rs     runs a plan, records the undo step
+src/files.rs     writes a config file whole or not at all
+src/lua.rs       finds the place for a new line in a Lua file, and checks that the file still loads
+src/menu.rs      where a menu entry is on this Omarchy
+src/renames.rs   commands that go by another name on this Omarchy
+src/cache.rs     the rules for the folder the model is in
 src/journal.rs   append-only change log
 src/system.rs    process and path access, with a fake for tests
 src/setup.rs     setup: the model download, the key, the command link, the release notice, removal
 plugin/          the Omarchy shell plugin: manifest, the text box, the setup service, strings
+tests/box/       types into the real text box, with stand-ins for Quickshell and Omarchy
 tools/           the release build, the real-model check, the timing bench, the plugin repository publisher, the plugin checks, the update and Omarchy A rehearsals
 train/           builds the training data and fine-tunes the model
 hf/              the Hugging Face model cards and upload script
@@ -555,6 +583,8 @@ Rust and Python share `tests/fixtures/prompt.json`, `wire.json`, `wire_v2.json` 
 
 ## Not checked yet
 
+Everything new in 0.4.3 has run in tests and on build machines, and on no desktop.
+
 1. The 0.4 text box with a person typing. `tools/check-plugin.py` reads the QML and `tools/update-rehearsal.sh` drives the session, and the box loaded on the laptop. Nobody has typed into it, watched a plan appear under the text or pressed Enter on one, because the laptop was locked during both trials and offline when 0.4.0 and 0.4.1 went out. Nobody has seen a slash command's listing in the box either. The longest, `/settings`, is 61 names in one wrapped paragraph.
 2. The update from 0.3.2 to 0.4.0 with `omarchy plugin update` on a real desktop, and the download of the 0.4 model by setup there. `tools/update-rehearsal.sh` replays that update on the build machine with both binaries and both models. The file is on Hugging Face, and so far only `tools/model-check.py` has fetched it from there, on the build machine and in CI.
 3. The aarch64 build on an ARM Omarchy desktop. CI covers the binary and the model on ARM Linux. The text box, the key and the settings code are the same on both processor types, and nobody has run them on ARM.
@@ -564,7 +594,7 @@ Rust and Python share `tests/fixtures/prompt.json`, `wire.json`, `wire_v2.json` 
 7. The text box when the desktop changes between the plan and Enter. `tools/update-rehearsal.sh` checks that `apply` stops and returns the new plan. Nobody has looked at the box showing it on a real desktop.
 8. Every setting line, key remap, window action, menu entry and autostart line on a real Hyprland. Three were applied and undone on the laptop. The rest are written from the 0.56 and Omarchy 4.5 sources and tested against a fake.
 9. What `omarchy toggle bar on` does. It sets a flag named `bar-off`, so Makase only uses the plain toggle for now.
-10. Omarchy releases other than 4.5.0. `makase doctor` lists any rule the installed release lacks, and those rules are left out of the grammar.
+10. Omarchy releases other than 4.5.0. The command list and the menu of 4.6 are in `tests/fixtures`, and the tests plan against both. Nothing has run on a 4.6 desktop. `makase doctor` lists any rule the installed release lacks, and Makase refuses those by name.
 
 ## Not built yet
 

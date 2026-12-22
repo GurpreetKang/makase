@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.4.3
+
+Fixes for what went wrong when people used it: Omarchy 4.6, requests in capitals, reminder times, a held Enter and a busy machine.
+
+Omarchy 4.6:
+
+- Omarchy 4.6 renamed some commands. Makase runs them under the new name where the old one is gone, and undo does the same. Written by Imacx-maria.
+- It also moved 26 of the 214 menu entries and dropped 8. Asked for one it does not have, Omarchy opens nothing and reports that all went well. Makase now reads the menu file the desktop uses, opens a moved entry by its new id and says which one is missing.
+- A command this Omarchy lacks is refused by name. It used to become the nearest command that was there.
+- `~/.config/hypr/bindings.lua` can end in a `return`. A new line goes in front of it, where it used to go after it and break the file. Written by 金糸雀. A `return` over several lines works too.
+
+What you type:
+
+- A request in capitals is understood. Of 752 test requests typed that way 0.4.2 missed 148, and this misses 8.
+- Two swapped letters in a longer word are put right before the model reads it.
+- The time of a reminder is worked out from your words, not by the model. "In an hour and 15 minutes" is 75 minutes, where it was 90. The plan says "Remind me in 1 hour 15 minutes". A time of more than 24 hours is refused, where "30 hours" was 30 minutes.
+- "Volume 250" is refused with the range, where it was 25%. The same goes for brightness, text size, and scaling steps and Wi-Fi bands that do not exist.
+
+Enter:
+
+- Holding Enter counts as one press. The key's repeats could ask, confirm and apply a shutdown in one go.
+- No plan is applied before it has been on screen for 400 ms, and a double tap does not confirm a risky one.
+
+Your files:
+
+- A config file is written beside the old one and put in its place whole, so a full disk cannot leave half a file. A Lua file that no longer loads after the change is put back.
+- An undo that fails halfway remembers what is left, and the next undo carries on there.
+- A volume change that fails halfway puts the old volume back.
+
+The model file:
+
+- The folder of the model belongs to you alone. It is closed to other users, may not be a link, and neither may the files in it. The checksum is worked out again whenever the file, the folder or the note beside it could have been changed by someone else. The first request after this update does that once.
+
+Speed:
+
+- With other programs using every CPU a request could take 17 seconds and more. Makase now looks at how busy the machine is and uses fewer threads.
+
+No request in the test files that 0.4.2 got right is wrong now. The model is the one from 0.4.0, so an update downloads nothing. Nobody has typed into this version on a real desktop yet, on 4.5 or 4.6. New in the tests is one that types into the real text box with real key events.
+
 ## 0.4.2
 
 A first try at Omarchy A, the port of Omarchy to Apple tablets and phones, written by Tom Ballard. Nothing changes on any other Omarchy.
