@@ -6,6 +6,7 @@
 mod action;
 mod apply;
 mod bind;
+mod cache;
 mod catalog;
 mod fast;
 mod files;

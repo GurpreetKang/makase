@@ -105,6 +105,15 @@ pub fn private_dir(dir: &std::path::Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // While others could write here, a saved state of the model may be
+        // theirs. It is made again in a moment, so it is not worth the doubt.
+        if std::fs::metadata(dir)?.permissions().mode() & 0o022 != 0 {
+            for entry in std::fs::read_dir(dir)?.flatten() {
+                if entry.path().extension().is_some_and(|ending| ending == "state") {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())

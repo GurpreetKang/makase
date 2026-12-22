@@ -86,6 +86,13 @@ impl Memory {
 /// with the 0.3 model. A new model has to pass every test with it first.
 pub const DEFAULT_MEMORY: Memory = Memory::F16;
 
+/// Whether the state of the prompt can be kept. llama.cpp reads it back as
+/// it is, so it has to come from a folder that is the user's alone.
+#[cfg_attr(not(feature = "llama"), allow(dead_code))]
+fn state_folder(paths: &Paths) -> bool {
+    crate::system::private_dir(&paths.state_dir).is_ok() && crate::cache::check_dir(&paths.state_dir).is_ok()
+}
+
 /// One state file per model file and kind of memory. A changed model gets a
 /// new name, and the old state is removed so it can never be loaded into the
 /// wrong weights. Releases before 0.4.0 wrote `prefix-` files for a context
@@ -116,7 +123,9 @@ fn state_path(paths: &Paths, model: &std::path::Path, memory: Memory) -> PathBuf
             }
         }
     }
-    paths.state_dir.join(name)
+    let state = paths.state_dir.join(name);
+    crate::cache::clear_strange(&state);
+    state
 }
 
 /// True when some process saved the state of the prompt for this model less
@@ -231,10 +240,7 @@ impl Model {
     pub fn open(paths: Option<&Paths>) -> Result<Self, String> {
         let path = model_path()?;
         let memory = Memory::from_env();
-        let state = paths.map(|p| {
-            let _ = std::fs::create_dir_all(&p.state_dir);
-            state_path(p, &path, memory)
-        });
+        let state = paths.filter(|p| state_folder(p)).map(|p| state_path(p, &path, memory));
         let c_path = cstring(&path.to_string_lossy())?;
         let mut err = [0u8; 256];
         let q8 = i32::from(memory == Memory::Q8);
@@ -410,6 +416,33 @@ mod tests {
         let model = paths.state_dir.join("m.gguf");
         std::fs::write(&model, b"one").unwrap();
         assert_ne!(state_path(&paths, &model, Memory::Q8), state_path(&paths, &model, Memory::F16));
+    }
+
+    #[test]
+    fn a_saved_state_is_only_kept_where_nobody_else_can_write() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let paths = temp_paths();
+        assert!(state_folder(&paths));
+        let state = paths.state_dir.join("prefix2-0123456789abcdef.state");
+        let lists = paths.state_dir.join("lists.json");
+        let write = || [&state, &lists].map(|file| std::fs::write(file, b"x").unwrap());
+        write();
+        assert!(state_folder(&paths) && state.exists());
+        // Others could have put this one there.
+        std::fs::set_permissions(&paths.state_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(state_folder(&paths) && !state.exists() && lists.exists());
+        // A link in the place of a state is taken away, never read through.
+        let model = paths.state_dir.join("m.gguf");
+        std::fs::write(&model, b"one").unwrap();
+        let place = state_path(&paths, &model, Memory::F16);
+        symlink(&lists, &place).unwrap();
+        assert_eq!(state_path(&paths, &model, Memory::F16), place);
+        assert!(std::fs::symlink_metadata(&place).is_err() && lists.exists());
+        // No state is kept behind a link.
+        let elsewhere = paths.home.join("elsewhere");
+        std::fs::rename(&paths.state_dir, &elsewhere).unwrap();
+        symlink(&elsewhere, &paths.state_dir).unwrap();
+        assert!(!state_folder(&paths));
     }
 
     #[test]

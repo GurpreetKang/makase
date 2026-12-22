@@ -6,13 +6,14 @@
 
 use crate::action::{Action, BindTarget};
 use crate::bind::SELF_PANEL;
+use crate::cache::Mark;
 use crate::catalog::Catalog;
 use crate::plan::{self, Outcome};
 use crate::system::{open_private, private_dir, Paths, System};
-use crate::{apply, files, journal, model};
+use crate::{apply, cache, files, journal, model};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::io::{IsTerminal, Write};
+use std::io::{IsTerminal, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -88,8 +89,8 @@ fn state_of(model: &Path, current: (&str, u64), earlier: &[(&str, u64)]) -> Mode
     }
 }
 
-/// The note beside a model that says which one it is: its SHA-256, and the
-/// size and modification time the file had when that was worked out.
+/// The note beside a model that says which one it is: its SHA-256, and what
+/// the file looked like when that was worked out.
 fn stamp_path(model: &Path) -> PathBuf {
     PathBuf::from(format!("{}.sha256", model.display()))
 }
@@ -101,51 +102,51 @@ fn part_path(target: &Path, sha: &str) -> PathBuf {
     PathBuf::from(format!("{}.{}.part", target.display(), &sha[..sha.len().min(12)]))
 }
 
-/// A file's size and modification time in nanoseconds.
-fn mark_of(file: &Path) -> Option<(u64, u128)> {
-    let meta = std::fs::metadata(file).ok()?;
-    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
-    Some((meta.len(), modified))
+fn write_stamp(model: &Path, sha: &str, mark: &Mark) {
+    let _ = cache::write(&stamp_path(model), &format!("{sha} {mark}\n"));
 }
 
-fn write_stamp(model: &Path, sha: &str) {
-    if let Some((size, modified)) = mark_of(model) {
-        let _ = std::fs::write(stamp_path(model), format!("{sha} {size} {modified}\n"));
-    }
-}
-
-/// The hash the stamp records, if the file has not changed since it was written.
-fn stamped(model: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(stamp_path(model)).ok()?;
-    let mut words = text.split_whitespace();
-    let (sha, size, modified) = (words.next()?, words.next()?.parse::<u64>().ok()?, words.next()?.parse::<u128>().ok()?);
-    (mark_of(model)? == (size, modified)).then(|| sha.to_string())
+/// The hash the stamp records, if it is one Makase wrote where nobody else
+/// could, and the file still looks the way it did then.
+fn stamped(model: &Path, mark: &Mark) -> Option<String> {
+    let (mut file, only_ours) = cache::open(&stamp_path(model)).ok()?;
+    let mut text = String::new();
+    file.read_to_string(&mut text).ok()?;
+    let (sha, noted) = text.trim_end().split_once(' ')?;
+    (only_ours && Mark::read(noted).as_ref() == Some(mark)).then(|| sha.to_string())
 }
 
 /// True when the file at `model` is the model with this size and hash. No
-/// file is loaded as a model before it passes this.
+/// file is loaded as a model before it passes this. A file that is a link or
+/// belongs to someone else never does, and neither does one in a folder that
+/// is or does.
 ///
 /// Two models of the same design are the same size to the byte, so the size
-/// alone cannot tell an update from the model before it. Hashing a few
-/// hundred megabytes on every request would be too slow, so the hash is
-/// worked out once and kept in a stamp, which stops counting as soon as the
-/// file's size or modification time changes. With `trust_stamp` off the file
-/// is hashed whatever the stamp says.
+/// alone cannot tell an update from the model before it. Hashing the file on
+/// every request would be too slow, so the hash is worked out once and kept
+/// in a stamp, which stops counting as soon as the file changes in any way.
+/// The file is hashed again if other users could write to it, to the stamp
+/// or to the folder. With `trust_stamp` off it is hashed whatever the stamp
+/// says.
 fn is_model(model: &Path, sha: &str, bytes: u64, trust_stamp: bool) -> bool {
-    if mark_of(model).map(|(size, _)| size) != Some(bytes) {
+    let Some(Ok(closed_dir)) = model.parent().map(cache::check_dir) else { return false };
+    let Ok((file, closed_file)) = cache::open(model) else { return false };
+    let Ok(mark) = Mark::of(&file) else { return false };
+    if mark.size != bytes {
         return false;
     }
-    if trust_stamp {
-        if let Some(known) = stamped(model) {
+    if trust_stamp && closed_dir && closed_file {
+        if let Some(known) = stamped(model, &mark) {
             return known == sha;
         }
     }
-    match sha256(model) {
-        Ok(hash) => {
-            write_stamp(model, &hash);
+    match hash_of(&file) {
+        // Nothing may have been written while the hash was being worked out.
+        Ok(hash) if Mark::of(&file).is_ok_and(|after| after == mark) => {
+            write_stamp(model, &hash, &mark);
             hash == sha
         }
-        Err(_) => false,
+        _ => false,
     }
 }
 
@@ -153,14 +154,16 @@ fn megabytes(bytes: u64) -> u64 {
     bytes / 1_000_000
 }
 
-fn sha256(file: &Path) -> Result<String, String> {
+/// The SHA-256 of an open file. The program that works it out gets the open
+/// file and no name, so it reads the file that was checked and no other.
+fn hash_of(file: &std::fs::File) -> Result<String, String> {
     for (program, args) in [("sha256sum", vec![]), ("shasum", vec!["-a", "256"])] {
-        if let Ok(out) = Command::new(program).args(&args).arg(file).output() {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if let Some(hash) = text.split_whitespace().next() {
-                    return Ok(hash.to_lowercase());
-                }
+        let input = file.try_clone().and_then(|mut input| input.rewind().map(|()| input));
+        let input = input.map_err(|e| format!("could not read the model: {e}"))?;
+        if let Ok(out) = Command::new(program).args(&args).stdin(input).stderr(Stdio::null()).output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(hash) = text.split_whitespace().next().filter(|hash| out.status.success() && hash.len() == 64) {
+                return Ok(hash.to_lowercase());
             }
         }
     }
@@ -208,17 +211,21 @@ fn try_lock(_file: &std::fs::File) -> bool {
     true
 }
 
+fn lock_path(target: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.lock", target.display()))
+}
+
 /// Downloads `url` to `target` and checks its size and SHA-256. A download
 /// that was cut off continues from where it stopped. `progress` gets the
 /// bytes on disk and the total, a few times a second.
 pub fn fetch(url: &str, sha: &str, bytes: u64, target: &Path, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
     let dir = target.parent().ok_or("the model path has no directory")?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    cache::make_dir(dir).map_err(|e| format!("the model has nowhere to go: {e}"))?;
     let part = part_path(target, sha);
-    let on_disk = |file: &Path| std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+    let on_disk = cache::size;
     // One download at a time. A second `makase setup` reports the first
     // one's progress and returns when it is done.
-    let lock_file = std::fs::File::create(format!("{}.lock", target.display())).map_err(|e| format!("could not create the download lock: {e}"))?;
+    let lock_file = cache::open_lock(&lock_path(target)).map_err(|e| format!("could not take the download lock: {e}"))?;
     let mut waited = false;
     while !try_lock(&lock_file) {
         waited = true;
@@ -237,6 +244,8 @@ pub fn fetch(url: &str, sha: &str, bytes: u64, target: &Path, progress: &mut dyn
             let _ = std::fs::remove_file(entry.path());
         }
     }
+    // `curl` writes through a link. Nothing but a file of ours may be there.
+    cache::clear_strange(&part);
     if on_disk(&part) > bytes {
         let _ = std::fs::remove_file(&part);
     }
@@ -281,19 +290,24 @@ pub fn fetch(url: &str, sha: &str, bytes: u64, target: &Path, progress: &mut dyn
         if !status.success() {
             let mut why = String::new();
             if let Some(mut stderr) = child.stderr.take() {
-                let _ = std::io::Read::read_to_string(&mut stderr, &mut why);
+                let _ = stderr.read_to_string(&mut why);
             }
             let why = why.trim().trim_start_matches("curl: ").to_string();
             return Err(format!("the model download stopped: {why}. Run `makase setup` to continue it"));
         }
     }
     progress(on_disk(&part).min(bytes), bytes);
-    if on_disk(&part) != bytes || sha256(&part)? != sha {
+    // Opening it closes it to other users too.
+    let (file, _) = cache::open(&part).map_err(|e| format!("could not read the download: {e}"))?;
+    if on_disk(&part) != bytes || hash_of(&file)? != sha {
         let _ = std::fs::remove_file(&part);
         return Err("the downloaded model does not match its checksum. Run `makase setup` again".into());
     }
     std::fs::rename(&part, target).map_err(|e| format!("could not move the model into place: {e}"))?;
-    write_stamp(target, sha);
+    // Being renamed changes how a file looks, so this comes after.
+    if let Ok(mark) = Mark::of(&file) {
+        write_stamp(target, sha, &mark);
+    }
     Ok(())
 }
 
@@ -303,7 +317,7 @@ pub fn fetch(url: &str, sha: &str, bytes: u64, target: &Path, progress: &mut dyn
 pub fn fetch_in_background() {
     let Some(target) = model::user_model_path() else { return };
     // A held lock means a download is under way.
-    match std::fs::File::create(format!("{}.lock", target.display())) {
+    match cache::open_lock(&lock_path(&target)) {
         Ok(lock) if try_lock(&lock) => {}
         _ => return,
     }
@@ -427,7 +441,7 @@ fn released_tags(dir: &Path) -> Option<String> {
         }
     }
     let mut listing = String::new();
-    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut listing).ok()?;
+    child.stdout.take()?.read_to_string(&mut listing).ok()?;
     Some(listing)
 }
 
@@ -896,6 +910,10 @@ pub fn run(args: &[String], sys: &dyn System) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn sha256(file: &Path) -> Result<String, String> {
+        hash_of(&std::fs::File::open(file).unwrap())
+    }
+
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("makase-setup-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1016,6 +1034,151 @@ mod tests {
         assert_eq!(state(b"old modem"), ModelState::Missing);
         std::fs::remove_file(&model).unwrap();
         assert_eq!(state_of(&model, (&new.1, 10), &[(&old.1, 9)]), ModelState::Missing);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder with one model in it that passes, and its hash and size.
+    fn cached(name: &str) -> (PathBuf, PathBuf, String, u64) {
+        let dir = scratch(name);
+        let source = dir.join("source.bin");
+        let body = vec![5u8; 40_000];
+        std::fs::write(&source, &body).unwrap();
+        let sha = sha256(&source).unwrap();
+        let target = dir.join("cache/makase.gguf");
+        fetch(&format!("file://{}", source.display()), &sha, 40_000, &target, &mut |_, _| {}).unwrap();
+        assert!(is_model(&target, &sha, 40_000, true));
+        (dir, target, sha, 40_000)
+    }
+
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn a_download_leaves_everything_closed_to_others() {
+        let (dir, target, ..) = cached("modes");
+        assert_eq!(mode(target.parent().unwrap()), 0o700);
+        for file in [target.clone(), stamp_path(&target), lock_path(&target)] {
+            assert_eq!(mode(&file), 0o600, "{}", file.display());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stamp that says the file is a model it is not. If it is trusted,
+    /// the wrong model passes.
+    fn forge(target: &Path, sha: &str) {
+        let (file, _) = cache::open(target).unwrap();
+        write_stamp(target, sha, &Mark::of(&file).unwrap());
+    }
+
+    #[test]
+    fn a_stamp_is_trusted_only_where_nobody_else_could_write() {
+        let (dir, target, _, bytes) = cached("trust");
+        let other = "1".repeat(64);
+        // The stamp is what is_model goes by, so this one passes. The tests
+        // below change one thing each, and the file is read again.
+        forge(&target, &other);
+        assert!(is_model(&target, &other, bytes, true));
+
+        let folder = target.parent().unwrap();
+        for open in [0o775, 0o777] {
+            forge(&target, &other);
+            chmod(folder, open);
+            assert!(!is_model(&target, &other, bytes, true), "the folder was {open:o}");
+            assert_eq!(mode(folder), 0o700);
+        }
+        forge(&target, &other);
+        chmod(&stamp_path(&target), 0o666);
+        assert!(!is_model(&target, &other, bytes, true), "anyone could write the stamp");
+        assert_eq!(mode(&stamp_path(&target)), 0o600);
+
+        chmod(&target, 0o666);
+        forge(&target, &other);
+        chmod(&target, 0o666);
+        assert!(!is_model(&target, &other, bytes, true), "anyone could write the model");
+        assert_eq!(mode(&target), 0o600);
+
+        // A stamp that is a link to one somebody else can change.
+        forge(&target, &other);
+        let moved = dir.join("stamp");
+        std::fs::rename(stamp_path(&target), &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, stamp_path(&target)).unwrap();
+        assert!(!is_model(&target, &other, bytes, true), "the stamp is a link");
+        assert!(!std::fs::symlink_metadata(stamp_path(&target)).unwrap().file_type().is_symlink());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stamp_from_an_earlier_release_is_checked_once_and_replaced() {
+        let (dir, target, sha, bytes) = cached("oldstamp");
+        let meta = std::fs::metadata(&target).unwrap();
+        let modified = meta.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        // As 0.4.2 wrote it, and naming the wrong model.
+        let other = "1".repeat(64);
+        std::fs::write(stamp_path(&target), format!("{other} {bytes} {modified}\n")).unwrap();
+        chmod(&stamp_path(&target), 0o644);
+        assert!(!is_model(&target, &other, bytes, true));
+        assert!(std::fs::read_to_string(stamp_path(&target)).unwrap().starts_with(&sha));
+        assert_eq!(mode(&stamp_path(&target)), 0o600);
+        assert!(is_model(&target, &sha, bytes, true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_model_swapped_with_its_time_set_back_is_read_again() {
+        let (dir, target, sha, bytes) = cached("setback");
+        let time = std::fs::metadata(&target).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&target, vec![6u8; bytes as usize]).unwrap();
+        std::fs::File::options().write(true).open(&target).unwrap().set_modified(time).unwrap();
+        assert!(!is_model(&target, &sha, bytes, true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_link_is_never_a_model_and_a_download_replaces_it() {
+        let (dir, target, sha, bytes) = cached("link");
+        let real = dir.join("real.gguf");
+        std::fs::rename(&target, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &target).unwrap();
+        assert!(!is_model(&target, &sha, bytes, true) && !is_model(&target, &sha, bytes, false));
+        assert_eq!(state_of(&target, (&sha, bytes), &[]), ModelState::Missing);
+        // Links are also where the download and its lock go.
+        let bait = dir.join("bait");
+        std::fs::write(&bait, "mine").unwrap();
+        std::os::unix::fs::symlink(&bait, part_path(&target, &sha)).unwrap();
+        let url = format!("file://{}", dir.join("source.bin").display());
+        fetch(&url, &sha, bytes, &target, &mut |_, _| {}).unwrap();
+        assert!(is_model(&target, &sha, bytes, true));
+        assert!(!std::fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&bait).unwrap(), "mine");
+        assert_eq!(std::fs::metadata(&real).unwrap().len(), bytes);
+
+        std::fs::remove_file(lock_path(&target)).unwrap();
+        std::os::unix::fs::symlink(&bait, lock_path(&target)).unwrap();
+        std::fs::remove_file(&target).unwrap();
+        assert!(fetch(&url, &sha, bytes, &target, &mut |_, _| {}).unwrap_err().contains("lock"));
+        assert_eq!(std::fs::read_to_string(&bait).unwrap(), "mine");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_behind_a_link_holds_no_model() {
+        let (dir, target, sha, bytes) = cached("linkdir");
+        let folder = target.parent().unwrap();
+        let elsewhere = dir.join("elsewhere");
+        std::fs::rename(folder, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, folder).unwrap();
+        assert!(!is_model(&target, &sha, bytes, true));
+        let url = format!("file://{}", dir.join("source.bin").display());
+        let why = fetch(&url, &sha, bytes, &target, &mut |_, _| {}).unwrap_err();
+        assert!(why.contains("is a link"), "{why}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
