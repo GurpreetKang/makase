@@ -9,10 +9,10 @@
 //! What the user typed is never lost to this. Text a reply copies out of the
 //! request, such as a reminder's message, is copied from what was typed.
 
-use crate::action::Action;
-use crate::bind::settle_webapp;
+use crate::action::{Action, BindTarget};
+use crate::bind::{self, settle_terminal, settle_webapp};
 use crate::grammar::Lists;
-use crate::hints::{close_edge, open_edge, Hints};
+use crate::hints::{capital, close_edge, open_edge, site, Hints};
 use crate::policy::{self, Arg};
 use crate::settings::{self, Kind};
 use std::collections::HashMap;
@@ -23,6 +23,9 @@ use std::sync::OnceLock;
 const LONGEST: f64 = 1440.0;
 /// One of `talk::QUESTIONS`.
 const WHEN: &str = "In how many minutes?";
+/// Two of `talk::REASONS`.
+const NO_BIND: &str = "Makase cannot bind that.";
+const TOO_MANY: &str = "Makase makes up to three changes at a time.";
 
 /// One request, as it was typed and as the model gets to read it. Both have
 /// the same number of words.
@@ -50,8 +53,14 @@ impl Request {
     /// refusal for the user to read. `dirs` is where installed programs have
     /// their desktop entries.
     pub fn settle(&self, actions: Vec<Action>, dirs: &[PathBuf]) -> Result<Vec<Action>, String> {
-        let settled = |action| settle_webapp(self.hints.tidy(action), self.hints.says_terminal(), dirs);
+        let settled = |action| settle_terminal(settle_webapp(self.hints.tidy(action), self.hints.says_terminal(), dirs), dirs);
         let mut actions: Vec<Action> = actions.into_iter().map(settled).collect();
+        if let Some(reason) = self.beyond(&actions) {
+            return Ok(vec![Action::Handoff { reason: reason.into() }]);
+        }
+        if let [action] = actions.as_mut_slice() {
+            self.settle_site(action);
+        }
         self.settle_reminders(&mut actions)?;
         for (at, action) in actions.iter().enumerate() {
             let others: Vec<&Action> = actions[..at].iter().chain(&actions[at + 1..]).collect();
@@ -96,6 +105,59 @@ impl Request {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Why the request is more than Makase does, where the model did not see it
+    /// and wrote a plan for something else.
+    fn beyond(&self, actions: &[Action]) -> Option<&'static str> {
+        // No binding runs a script. With only app names on offer, "bind
+        // super+k to ~/bin/backup.sh" came back as VS Code.
+        let webapp = |action: &Action| {
+            matches!(
+                action,
+                Action::Bind {
+                    target: BindTarget::Webapp(_),
+                    ..
+                }
+            )
+        };
+        let binds = actions.iter().any(|action| matches!(action, Action::Bind { .. }));
+        let a_picture = ["wallpaper", "background", "picture"].iter().any(|word| self.text.contains(word));
+        if binds && !a_picture && self.text.split(' ').any(|word| is_path(word) || is_script(word) && !actions.iter().any(webapp)) {
+            return Some(NO_BIND);
+        }
+        // A reply holds three changes, and with four asked for one of them was
+        // dropped without a word. Only a plain list is counted. In a longer
+        // sentence a comma does not always start another change.
+        let parts = parts(&self.text);
+        let a_list = parts.len() > 3 && parts.iter().all(|part| part.split(' ').count() <= 5);
+        let reminds = actions.iter().any(|action| matches!(action, Action::Cmd { argv } if argv[0] == "reminder"));
+        (actions.len() == 3 && a_list && !reminds).then_some(TOO_MANY)
+    }
+
+    /// The model knows some websites by name. For an app it has never heard of
+    /// it can pick one of those, so "bind super+d to newsflash" opened Notion.
+    /// When the request does not name the site and ends in a name nobody
+    /// knows, the binding starts the program of that name.
+    fn settle_site(&self, action: &mut Action) {
+        let Action::Bind { label, target, .. } = action else { return };
+        let BindTarget::Webapp(link) = &*target else { return };
+        let Some((slug, name, _)) = bind::WEBAPP_ALIASES.iter().find(|(_, _, known)| known == link) else {
+            return;
+        };
+        let letters = |text: &str| text.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
+        let said = letters(&self.text);
+        let host = site(link).unwrap_or_default();
+        let named = name.split(' ').map(letters).filter(|word| word.len() > 2).chain([slug.to_string(), letters(name), host]);
+        if named.into_iter().any(|name| !name.is_empty() && said.contains(&name)) || self.text.contains("web") {
+            return;
+        }
+        let last = close_edge(open_edge(self.text.rsplit(' ').next().unwrap_or("")));
+        let a_name = last.len() >= 4 && last.starts_with(|c: char| c.is_ascii_lowercase()) && last.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        if a_name && !known_words().contains_key(last) && distance(last, slug) > 2 && self.hints.ids.iter().any(|id| id == last) {
+            *label = capital(last);
+            *target = BindTarget::Launch(last.to_string());
         }
     }
 
@@ -219,6 +281,56 @@ impl Request {
         }
         Ok(())
     }
+}
+
+/// `~/bin/backup`, `./start.sh`, `/opt/tools/run`.
+fn is_path(word: &str) -> bool {
+    let bare = close_edge(open_edge(word));
+    let rest = ["~/", "./", "/"].iter().find_map(|start| bare.strip_prefix(start));
+    rest.is_some_and(|rest| rest.len() > 1 && rest.starts_with(|c: char| c.is_alphanumeric() || c == '.'))
+}
+
+fn is_script(word: &str) -> bool {
+    const ENDINGS: &[&str] = &["sh", "bash", "zsh", "fish", "py", "rb", "pl", "lua"];
+    let bare = close_edge(open_edge(word));
+    !bare.contains("://") && bare.rsplit_once('.').is_some_and(|(name, ending)| !name.is_empty() && ENDINGS.contains(&ending))
+}
+
+/// The things a request lists: `mute, lock and dim` is three.
+fn parts(text: &str) -> Vec<String> {
+    const BETWEEN: &[&str] = &["and", "then", "plus", "also", "&"];
+    const NOTHING: &[&str] = &["please", "pls", "plz", "hey", "hi", "ok", "okay", "thanks", "thank you", "now"];
+    let mut parts = vec![String::new()];
+    for word in text.split(' ').filter(|word| !word.is_empty()) {
+        if BETWEEN.contains(&word) {
+            parts.push(String::new());
+            continue;
+        }
+        let part = parts.last_mut().expect("never empty");
+        if !part.is_empty() {
+            part.push(' ');
+        }
+        part.push_str(close_edge(word));
+        if word.ends_with([',', ';']) {
+            parts.push(String::new());
+        }
+    }
+    parts.retain(|part| !part.is_empty() && !NOTHING.contains(&part.as_str()));
+    parts
+}
+
+/// How many letters have to be added, dropped or changed.
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut corner = std::mem::replace(&mut row[0], i + 1);
+        for (j, y) in b.iter().enumerate() {
+            let next = (corner + usize::from(x != *y)).min(row[j] + 1).min(row[j + 1] + 1);
+            corner = std::mem::replace(&mut row[j + 1], next);
+        }
+    }
+    row[b.len()]
 }
 
 /// The numbers in what an action sets.
@@ -1037,6 +1149,109 @@ mod tests {
             ("no swipe with 3 fingers", swipe("off")),
         ] {
             assert_eq!(read(typed).settle(vec![action.clone()], &[]).unwrap(), [action], "{typed}");
+        }
+    }
+
+    fn bound(label: &str, target: BindTarget) -> Action {
+        Action::Bind {
+            keys: "SUPER + K".into(),
+            label: label.into(),
+            target,
+        }
+    }
+
+    fn launch(name: &str) -> Action {
+        bound(&capital(name), BindTarget::Launch(name.into()))
+    }
+
+    #[test]
+    fn a_key_is_never_bound_to_something_else_than_the_script_asked_for() {
+        let refused = [Action::Handoff { reason: NO_BIND.into() }];
+        for typed in [
+            "bind super+k to run ~/bin/backup.sh",
+            "BIND SUPER+K TO RUN ~/BIN/BACKUP.SH",
+            "super+k runs /usr/local/bin/sync-notes",
+            "make super+k execute ./start.sh",
+            "bind super+k to \"~/.local/bin/vpn up\"",
+            "bind super+k to cleanup.sh",
+            "bind super+k to notes.py.",
+        ] {
+            assert_eq!(read(typed).settle(vec![launch("code")], &[]).unwrap(), refused, "{typed}");
+        }
+        // Two changes, and one of them is that.
+        let two = vec![launch("runs"), cmd(&["theme", "bg", "set", "/usr/local/bin/sync-notes"])];
+        assert_eq!(read("super+k runs /usr/local/bin/sync-notes").settle(two, &[]).unwrap(), refused);
+        for (typed, action) in [
+            ("bind super+k to code", launch("code")),
+            ("bind super+/ to code", launch("code")),
+            ("bind super / to code", launch("code")),
+            ("bind super+k to bun.sh", bound("Bun", BindTarget::Webapp("https://bun.sh".into()))),
+            ("bind super+k to node.js", launch("node.js")),
+            (
+                "bind super+k to https://example.com/run.sh",
+                bound("Example", BindTarget::Webapp("https://example.com/run.sh".into())),
+            ),
+            ("set the wallpaper to ~/Pictures/sea and bind super+k to code", launch("code")),
+        ] {
+            assert_eq!(read(typed).settle(vec![action.clone()], &[]).unwrap(), [action], "{typed}");
+        }
+    }
+
+    #[test]
+    fn a_list_of_four_changes_is_refused_and_not_cut_to_three() {
+        let three = || vec![cmd(&["toggle", "bar"]), cmd(&["toggle", "nightlight"]), cmd(&["restart", "wifi"])];
+        for typed in [
+            "mute, lock, hide the bar and turn on the night light",
+            "mute; lock; hide the bar; restart wifi",
+            "mute and lock and hide the bar and restart wifi and dim",
+            "please mute, lock, hide the bar, then restart wifi, thanks",
+        ] {
+            assert_eq!(read(typed).settle(three(), &[]).unwrap(), [Action::Handoff { reason: TOO_MANY.into() }], "{typed}");
+        }
+        for typed in [
+            "hide the bar, turn on the night light and restart wifi",
+            "hey, hide the bar, turn on the night light, and restart wifi, please",
+            // Long parts can belong together.
+            "hide the bar, the screen is much too bright for me at night, so night light and restart wifi",
+        ] {
+            assert_eq!(read(typed).settle(three(), &[]).unwrap(), three(), "{typed}");
+        }
+        // Four parts and one change is the model's reading, and it stands.
+        let one = vec![cmd(&["reminder", "10", "buy milk, eggs, bread and butter"])];
+        let typed = "remind me in 10 minutes to buy milk, eggs, bread and butter";
+        assert_eq!(read(typed).settle(one.clone(), &[]).unwrap(), one);
+    }
+
+    #[test]
+    fn a_site_the_request_does_not_name_is_not_opened() {
+        let notion = || bound("Notion", BindTarget::Webapp("https://notion.so".into()));
+        assert_eq!(read("bind super+k to newsflash").settle(vec![notion()], &[]).unwrap(), [launch("newsflash")]);
+        for typed in [
+            "bind super+k to notion",
+            "bind super+k to noton",
+            "bind super+k to my notion notes",
+            // A word the training requests use may stand for a site.
+            "bind super+k to notes",
+            "bind super+k to the foobaz web app",
+            "bind super+k to 12",
+        ] {
+            assert_eq!(read(typed).settle(vec![notion()], &[]).unwrap(), [notion()], "{typed}");
+        }
+    }
+
+    #[test]
+    fn a_terminal_program_gets_a_terminal() {
+        for (name, command) in [("zellij", "zellij"), ("superfile", "spf"), ("television", "tv")] {
+            let got = read(&format!("bind super+k to {name}")).settle(vec![launch(name)], &[]).unwrap();
+            assert_eq!(got, [bound(&capital(name), BindTarget::Tui(command.into()))]);
+        }
+        assert_eq!(read("bind super+k to foliate").settle(vec![launch("foliate")], &[]).unwrap(), [launch("foliate")]);
+    }
+
+    #[test]
+    fn a_distance_is_the_least_number_of_changes() {
+        for (a, b, n) in [("", "", 0), ("abc", "", 3), ("basemcamp", "basecamp", 1), ("notion", "noiton", 2), ("kitten", "sitting", 3)] {
+            assert_eq!((distance(a, b), distance(b, a)), (n, n), "{a} {b}");
         }
     }
 

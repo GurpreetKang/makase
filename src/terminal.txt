@@ -1,0 +1,75 @@
+adbtop
+alot
+amfora
+ansible-navigator
+astroterm
+atuin
+binsider
+boinctui
+bpython
+bulletty
+bwm-ng
+caligula
+cgdb
+chess-tui
+dhex
+duf
+dust
+felix
+flamelens
+flawz
+gitlogue
+gitu
+glim
+gpg-tui
+heretek
+hexpatch
+hledger-iadd
+iptraf-ng
+iptstate
+isd
+jnettop
+kubetui
+kudu
+lnav
+mdfried
+mirro-rs
+mqttui
+njconnect
+nyancat
+openapi-tui
+oryx
+pianobar
+poketex
+rainfrog
+rmpc
+rtorrent
+rucola
+rust-kanban
+rustnet
+s-tui
+serie
+serpl
+soundscope
+spotify-player spotify_player
+sshs
+superfile spf
+syd-tui
+systemctl-tui
+taskim
+taskwarrior-tui
+tdf
+television tv
+termdown
+termscp
+tty-solitaire ttysolitaire
+ttyper
+tui-journal tjournal
+tuicr
+uwsgitop
+visidata vd
+vit
+vortix
+wavemon
+wireman
+zellij

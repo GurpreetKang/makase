@@ -323,6 +323,41 @@ pub fn settle_webapp(action: Action, said_terminal: bool, app_dirs: &[std::path:
     }
 }
 
+/// Programs that run in a terminal, by the name people use and, where it is
+/// another, the command that starts them. Taken from the package lists of Arch
+/// Linux: the description says so, and the command is in the package. `TUIS`
+/// in `hints.rs` has the ones the training rows know, and a name on neither
+/// list is taken for a desktop app.
+fn terminal_program(name: &str) -> Option<&'static str> {
+    let trained = crate::hints::TUIS.iter().find(|known| **known == name).copied();
+    trained.or_else(|| {
+        include_str!("terminal.txt").lines().find_map(|line| {
+            let (known, command) = line.split_once(' ').unwrap_or((line, line));
+            (known == name).then_some(command)
+        })
+    })
+}
+
+/// Puts a terminal program in a terminal when nothing on this machine says how
+/// it runs. A desktop entry, where there is one, is asked later and decides.
+pub fn settle_terminal(action: Action, app_dirs: &[std::path::PathBuf]) -> Action {
+    match action {
+        Action::Bind {
+            keys,
+            label,
+            target: BindTarget::Launch(name),
+        } => {
+            let command = terminal_program(&name).filter(|_| how_it_runs(&name, app_dirs).is_none());
+            Action::Bind {
+                keys,
+                label,
+                target: command.map_or(BindTarget::Launch(name), |command| BindTarget::Tui(command.into())),
+            }
+        }
+        other => other,
+    }
+}
+
 /// This plugin's own id. `makase setup` binds a key to it. It is not in the
 /// grammar, so the model can never pick it.
 pub const SELF_PANEL: &str = "io.github.itsthecsguy.makase";
