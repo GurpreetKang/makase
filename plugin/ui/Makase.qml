@@ -69,8 +69,9 @@ Item {
   // A preview's answer that is not a plan: a question, or why not. It waits
   // for Enter, because a question in the middle of a word only distracts.
   property string previewLine: ""
-  // When a preview's plan appeared, in milliseconds.
-  property double previewShownAt: 0
+  // When the plan on screen appeared, and when Enter last went down, in milliseconds.
+  property double planShownAt: 0
+  property double enterAt: 0
 
   property color background: Commons.Color.menu.background
   property color foreground: Commons.Color.menu.text
@@ -200,7 +201,6 @@ Item {
       }
       if (event.event === "proposal") {
         root.handle(line)
-        root.previewShownAt = Date.now()
       } else if (event.event === "question" || event.event === "handoff") {
         root.previewLine = line
       } else {
@@ -264,6 +264,9 @@ Item {
 
   function submit() {
     const text = input.text.trim()
+    const now = Date.now()
+    const sinceEnter = now - root.enterAt
+    root.enterAt = now
     if (root.phase === "busy" || root.phase === "setup") return
     if (root.waitingSession) {
       // Enter on a preview still on its way makes it the request itself.
@@ -283,14 +286,13 @@ Item {
       root.reset()
     }
     if (root.phase === "proposal" && root.planId) {
-      // A plan that appeared while typing takes a second Enter when it has
-      // not been on screen long enough to read, and when it changes how the
-      // desktop behaves. Every other plan took two already.
-      if (root.previewForText !== "") {
-        const unread = root.risky || Date.now() - root.previewShownAt < 400
-        root.previewForText = ""
-        if (unread) return
-      }
+      // No plan is applied before it has been on screen long enough to read.
+      // A change to how the desktop behaves takes an Enter of its own too,
+      // and two quick taps count as one.
+      const first = root.previewForText !== ""
+      const unread = now - root.planShownAt < 400
+      root.previewForText = ""
+      if (unread || root.risky && (first || sinceEnter < 400)) return
       root.run(["apply", root.planId], strings.t("applying"))
     } else if (root.isUndo(text)) {
       root.forgetPreview()
@@ -322,6 +324,7 @@ Item {
 
     if (event.event === "proposal") {
       root.phase = "proposal"
+      root.planShownAt = Date.now()
       root.planId = String(event.id || "")
       root.headline = String(event.summary || "")
       root.detail = String(event.detail || "")
@@ -527,6 +530,11 @@ Item {
             if (root.livePreview) previewTimer.restart()
           }
           Keys.onEscapePressed: root.dismiss()
+          // A held key repeats. Only the press itself counts as Enter, so
+          // holding it cannot ask, confirm and apply in one go.
+          Keys.onPressed: function(event) {
+            if (event.isAutoRepeat && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) event.accepted = true
+          }
         }
 
         Text {

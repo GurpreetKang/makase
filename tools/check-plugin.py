@@ -168,7 +168,7 @@ for name in ("apply", "undo"):
     inside = re.search(r"\n  function submit\(\) \{.*?\n  \}\n", qml, re.S)
     if len(starts) != 1 or not inside or not inside.start() < starts[0] < inside.end():
         problems.append(f"Makase.qml: `{name}` must start in one place, from Enter in submit()")
-if "if (root.previewing) {" not in qml or "root.previewShownAt = Date.now()" not in qml:
+if "if (root.previewing) {" not in qml or "root.planShownAt = Date.now()" not in qml:
     problems.append("Makase.qml: a preview's answer must be told apart from a request's")
 # Enter is the only way into `submit`, and `submit` holds the three rules that
 # keep a previewed plan from being applied unseen or for other words.
@@ -177,11 +177,13 @@ if qml.count("root.submit()") != 1 or "onAccepted: root.submit()" not in qml:
 submit = re.search(r"\n  function submit\(\) \{(.*?)\n  \}\n", qml, re.S)
 for needed, why in [
     ('root.previewForText !== "" && root.previewForText !== text', "a previewed plan for other words than the box holds must be dropped on Enter"),
-    ("const unread = root.risky || Date.now() - root.previewShownAt < 400", "a previewed plan that is risky or just appeared must take a second Enter"),
-    ("if (unread) return", "a previewed plan that is risky or just appeared must take a second Enter"),
+    ("const unread = now - root.planShownAt < 400", "a plan that just appeared must take another Enter"),
+    ("if (unread || root.risky && (first || sinceEnter < 400)) return", "a risky plan must take a second Enter that is not a double tap"),
 ]:
     if not submit or needed not in submit.group(1):
         problems.append(f"Makase.qml: {why}")
+if "if (event.isAutoRepeat && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) event.accepted = true" not in qml:
+    problems.append("Makase.qml: a held Enter must count once")
 answer = re.search(r"\n    if \(root\.previewing\) \{(.*?)\n    \}\n    root\.handle\(line\)", qml, re.S)
 if not answer or "root.previewForText !== input.text.trim()" not in answer.group(1) or "submit" in answer.group(1) or "root.run(" in answer.group(1):
     problems.append("Makase.qml: a preview's answer is shown only for the words in the box, and applies nothing")

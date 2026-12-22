@@ -1,0 +1,5 @@
+module qs.Ui
+TextField 1.0 TextField.qml
+OverlayWindow 1.0 OverlayWindow.qml
+BorderSurface 1.0 BorderSurface.qml
+Translations 1.0 Translations.qml
