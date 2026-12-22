@@ -43,7 +43,7 @@ The model file:
 Speed:
 
 - A busy machine no longer stalls a request. Held to four CPUs with another program on one of them, 0.4.2 did not finish four requests in 40 seconds. This took 33 ms for each, and 0.3 seconds with 16 programs on the four. Makase now looks at how many CPUs are free and uses no more threads than that. A step that still takes too long is stopped and done again on one thread.
-- Makase guesses the reply from your words and lets the model check several words of the guess at once. The replies are the same with and without it in 2,620 test requests. On an Apple CPU with four threads a request went from 30 to 23 ms. The Linux build for ARM gains about 5%. On x86-64 it has not been measured yet.
+- Makase guesses the reply from your words and lets the model check several words of the guess at once. The replies are the same with and without it in 2,620 test requests. On an Apple CPU with four threads a request went from 30 to 23 ms. On GitHub's x86-64 machine it went from 52 to 45 ms. The Linux build for ARM gains 5% at most on requests like these.
 
 No request in the test files that 0.4.2 got right is wrong now. The model is the one from 0.4.0, so an update downloads nothing. Nobody has typed into this version on a real desktop yet, on 4.5 or 4.6. New in the tests is one that types into the real text box with real key events.
 

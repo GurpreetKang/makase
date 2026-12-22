@@ -132,7 +132,7 @@ What a reply copies out of the request, such as a reminder's message or the name
 
 The grammar lets the model write a number that is out of range, and the planner refuses it with the range. With only the allowed numbers on offer, "volume 250" came back as 25%. A value that is one of a few numbers, such as a scaling step, is refused with the list when the request names another number that no other part of the reply uses. The model stops at three digits, so "volume 1000" would still be 100%. The number is made whole again before the planner sees it.
 
-On 752 hand-written requests typed in capitals 0.4.2 missed 151 and this misses 3. On 474 of them with two letters swapped it was 94 and is 7. Typed as they were written, 0.4.2 missed 8 and this misses 3. The 0.4.2 numbers are from an x86-64 build and the new ones from an Apple CPU. Of 477 with a letter missing, too many or wrong, which are in `train/typos.jsonl`, 0.4.2 missed 71 and this misses 11, both on an Apple CPU. The aarch64 Linux build misses 5 of the requests as written, where 0.4.2 missed 10 on the same machine.
+On 752 hand-written requests typed in capitals 0.4.2 missed 151 and this misses 3. On 474 of them with two letters swapped it was 94 and is 7. Typed as they were written, 0.4.2 missed 8 and this misses 3. The 0.4.2 numbers are from an x86-64 build and the new ones from an Apple CPU. Of 477 with a letter missing, too many or wrong, which are in `train/typos.jsonl`, 0.4.2 missed 71 and this misses 11, both on an Apple CPU. The x86-64 release build misses the same 3 and 11. The aarch64 one misses 5 of the requests as written, where 0.4.2 missed 10, and 12 of those with a wrong letter.
 
 ### Slash commands
 
@@ -488,7 +488,14 @@ How much it saves depends on what one more token in a run costs. These are 100 r
 | Apple CPU, built for it | 30 ms | 23 ms | 10.1 to 4.0 |
 | aarch64 Linux release build, in a virtual machine | 64 ms | 61 ms | 10.1 to 4.0 |
 
-The release build for aarch64 uses no instruction beyond ARMv8.0, so reading a token costs it more than half of what a run does. The x86-64 build has not been measured.
+The release builds on the machines of GitHub, over all 752 hand-written requests:
+
+| | Without | With | Runs of the model |
+|---|---|---|---|
+| x86-64 | 52 ms | 45 ms | 7.7 to 3.6 |
+| aarch64 | 89 ms | 87 ms | 7.7 to 3.6 |
+
+The release build for aarch64 uses no instruction beyond ARMv8.0, so reading a token costs it more than half of what a run does.
 
 `tools/guess-check.py <binary>` runs every test set and a few hundred half-typed requests both ways and fails if one reply differs. CI runs it on both processor types. `MAKASE_GUESS=off` turns all of this off, for that check and for measuring.
 
