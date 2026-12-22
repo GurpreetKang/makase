@@ -120,14 +120,14 @@ The action goes through the same planner and policy as a reply from the model. `
 The model was trained on requests in lower case with few typing slips, and it copies numbers better than it adds them up. `src/request.rs` does three things around it.
 
 - A request in capitals, or With Every Word Capitalized, is read in lower case. A path or a web address keeps its case.
-- Two swapped letters are put back when that makes exactly one common word, so "the rihgt" is the right. Only words of five letters and more are looked at, never one the training requests use, part of a path, an address, a key chord or an installed theme or font. A missing or an extra letter is left to the model, because there one real name often becomes another. `train/words.py` writes the word list.
+- Two swapped letters are put back when that makes exactly one common word, so "the rihgt" is the right. It looks only at words of five letters and more. It leaves alone any word the training requests use, paths, addresses, key chords, and the names of installed themes and fonts. A missing or an extra letter is left to the model, because there one real name often becomes another. `train/words.py` writes the word list.
 - The time of a reminder comes from the request's own words: "an hour and 15 minutes", "2h30m", "half an hour", "a couple of hours". It has to be whole minutes, from 1 to 1,440. When two times are there and the model's number is neither, Makase asks.
 
 What a reply copies out of the request, such as a reminder's message or the name of a picture, is copied from what was typed and not from the version the model read.
 
 The grammar lets the model write a number that is out of range, and the planner refuses it with the range. With only the allowed numbers on offer, "volume 250" came back as 25%. A value that is one of a few numbers, such as a scaling step, is refused with the list when the request names another number.
 
-On 752 hand-written requests typed in capitals 0.4.2 missed 148 and this misses 8. On 474 of them with two letters swapped it was 95 and is 19. The requests as they were written give the same replies as before.
+On 752 hand-written requests typed in capitals 0.4.2 missed 151 and this misses 9. On 474 of them with two letters swapped it was 94 and is 19. The requests as they were written give the same replies as before.
 
 ### Slash commands
 
@@ -310,7 +310,7 @@ A release goes out in this order, so that no step points at something that is no
 3. Run `tools/publish-plugin.sh --candidate <version>`. It pushes the release commit to a branch of the plugin repository that no installed copy follows. Point one real machine at that branch, run `omarchy plugin update` there and try the box. Then `tools/publish-plugin.sh --promote <version>` fast-forwards the default branch to that same commit and tags it. `--push` does both at once, untested. The history of the default branch is never rewritten: an update is a fast-forward, and a rewritten history leaves every installed copy unable to update.
 4. Open a plugin verification request at the marketplace for the new commit. Until a maintainer approves it, the listing says "Update unverified".
 
-`tools/update-rehearsal.sh` replays an update on a Linux machine with stand-ins for the desktop commands: the previous release's binary and model, then a build that expects another model, then one that expects a third model of the same size. It also checks the release notice against a local repository with a newer tag.
+`tools/update-rehearsal.sh` replays an update on a Linux machine with stand-ins for the desktop commands: the previous release's binary and model, then a build that expects another model, then one that expects a third model of the same size. It also checks the release notice against a local repository with a newer tag. `tools/same-model-rehearsal.sh` does the same for two releases that share a model, with their real binaries. No download may start, a change the old one made can be undone by the new one, and the old one still works when it is put back.
 
 ## Safety rules
 
@@ -439,6 +439,19 @@ The `llama` feature needs cmake and a C++ compiler. It expects llama.cpp at `ven
 | `MAKASE_REPACK=on` | At build time, let llama.cpp repack 4-bit weights when it loads them. See below |
 
 The model's threads wait for each other by spinning. On a machine where every CPU has work, a waiting thread takes the CPU from the one it waits for. On 14 CPUs with a load of 29, a request at 8 threads took 17 to 29 seconds and one at a single thread took 0.1 s. So `src/threads.rs` counts the threads that want a CPU before each request and takes no more than are left. If one step still takes far too long, the shim moves the rest of the reply to one thread.
+
+Measured on a Linux machine with the x86-64 builds, both held to four CPUs with `taskset`, beside programs that never pause. The times are the median and the worst of 24 requests. 0.4.2 ran on 4 threads and got one try at four requests.
+
+| Busy programs | 0.4.3 median | 0.4.3 worst | 0.4.2 |
+|---|---|---|---|
+| 0 | 27 ms | 34 ms | 27 ms |
+| 1 | 32 ms | 42 ms | not done in 40 s |
+| 2 | 45 ms | 78 ms | not done in 40 s |
+| 4 | 154 ms | 220 ms | not done in 40 s |
+| 8 | 229 ms | 331 ms | not done in 40 s |
+| 16 | 380 ms | 539 ms | not done in 40 s |
+
+With 8 such programs stopped and started 119 times during 300 requests, the slowest request took 376 ms and every reply was the same as on a quiet machine.
 
 llama.cpp can repack 4-bit weights into a layout for the CPU's widest vector unit as it loads a model. The repacked copy is private memory on top of the mapped file, and it is made again on every start. The 0.4 model is 4-bit throughout, so the copy is as large as the file. Release builds leave it out. The numbers below are for the 0.4 model and six requests, and `tools/bench.py` printed them.
 

@@ -13,7 +13,7 @@ Omarchy 4.6:
 
 What you type:
 
-- A request in capitals is understood. Of 752 test requests typed that way 0.4.2 missed 148, and this misses 8.
+- A request in capitals is understood. Of 752 test requests typed that way 0.4.2 missed 151, and this misses 9.
 - Two swapped letters in a longer word are put right before the model reads it.
 - The time of a reminder is worked out from your words, not by the model. "In an hour and 15 minutes" is 75 minutes, where it was 90. The plan says "Remind me in 1 hour 15 minutes". A time of more than 24 hours is refused, where "30 hours" was 30 minutes.
 - "Volume 250" is refused with the range, where it was 25%. The same goes for brightness, text size, and scaling steps and Wi-Fi bands that do not exist.
@@ -35,7 +35,7 @@ The model file:
 
 Speed:
 
-- With other programs using every CPU a request could take 17 seconds and more. Makase now looks at how busy the machine is and uses fewer threads.
+- A busy machine no longer stalls a request. Held to four CPUs with another program on one of them, 0.4.2 did not finish four requests in 40 seconds. This took 32 ms for each, and 0.4 seconds with 16 programs on the four. Makase now looks at how many CPUs are free and uses no more threads than that. On an idle machine it is as fast as before.
 
 No request in the test files that 0.4.2 got right is wrong now. The model is the one from 0.4.0, so an update downloads nothing. Nobody has typed into this version on a real desktop yet, on 4.5 or 4.6. New in the tests is one that types into the real text box with real key events.
 
