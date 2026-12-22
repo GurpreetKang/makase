@@ -100,10 +100,8 @@ impl Request {
                     }
                 }
             }
-            Action::Set { key, to } => {
-                if settings::find(key).is_some_and(|setting| matches!(setting.kind, Kind::Int { .. } | Kind::Percent)) {
-                    *to = whole(to).unwrap_or_else(|| to.clone());
-                }
+            Action::Set { key, to } if settings::find(key).is_some_and(|setting| matches!(setting.kind, Kind::Int { .. } | Kind::Percent)) => {
+                *to = whole(to).unwrap_or_else(|| to.clone());
             }
             _ => {}
         }

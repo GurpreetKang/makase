@@ -53,11 +53,8 @@ pub fn room_for_a_line(text: &str) -> Option<usize> {
                     "function" | "if" | "do" | "repeat" => depth += 1,
                     "end" | "until" => depth = depth.checked_sub(1)?,
                     // Lua ends a file at its `return`. A second one is an error.
-                    "return" if depth == 0 => {
-                        if last_return.replace(at).is_some() {
-                            return None;
-                        }
-                    }
+                    "return" if depth == 0 && last_return.is_some() => return None,
+                    "return" if depth == 0 => last_return = Some(at),
                     _ => {}
                 }
                 at = end;
