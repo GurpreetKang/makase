@@ -27,6 +27,8 @@ struct mk_model {
     int32_t n_threads;
     // Whether a step that takes far too long lowers the number of threads.
     bool may_drop;
+    // When the step that is running has taken too long, or 0 for never.
+    int64_t deadline;
     bool kv_q8;
     // Made by the first request, when the size of the prompt is known, and
     // made again if a later one needs more room.
@@ -87,6 +89,35 @@ static bool tokenize(const llama_vocab *vocab, const char *text, bool special, s
     return true;
 }
 
+// llama.cpp asks this after every operation of a step.
+static bool too_late(void *data) {
+    const mk_model *m = (const mk_model *) data;
+    return m->deadline != 0 && llama_time_us() > m->deadline;
+}
+
+// Threads that wait for each other on a machine with no CPU to spare take
+// seconds for a step that takes a few milliseconds. One thread waits for
+// nobody. So a step on several threads gets a limit, and one that goes over
+// it is stopped and done again on one thread, which has none. A slow laptop
+// reads a token in 2 ms and writes one in 10, so the limit is outside what a
+// slow machine explains.
+static int32_t run_step(mk_model *m, int32_t count) {
+    const bool limited = m->may_drop && m->n_threads > 1;
+    m->deadline = limited ? llama_time_us() + 80000 + 4000 * (int64_t) count : 0;
+    int32_t status = llama_process(m->ctx, LLAMA_PROCESS_TYPE_DECODE, m->batch);
+    const bool late = too_late(m);
+    m->deadline = 0;
+    if (late) {
+        m->n_threads = 1;
+        llama_set_n_threads(m->ctx, 1, 1);
+    }
+    // 2 says it was stopped, and its tokens are out of the memory again.
+    if (late && status == 2) {
+        status = llama_process(m->ctx, LLAMA_PROCESS_TYPE_DECODE, m->batch);
+    }
+    return status;
+}
+
 // Evaluates `n` tokens that start at position `pos_0`, a batch at a time.
 static int32_t process(mk_model *m, const llama_token *tokens, int32_t n, llama_pos pos_0) {
     const int32_t step = (int32_t) llama_n_batch(m->ctx);
@@ -102,16 +133,7 @@ static int32_t process(mk_model *m, const llama_token *tokens, int32_t n, llama_
             llama_batch_ext_set_pos(m->batch, idx, &pos);
         }
         llama_batch_ext_set_output_logits(m->batch, count - 1, true);
-        const int64_t t_step = llama_time_us();
-        const int32_t status = llama_process(m->ctx, LLAMA_PROCESS_TYPE_DECODE, m->batch);
-        // Threads that wait for each other on a machine with no CPU to spare
-        // take seconds for a step that takes a few milliseconds. One thread
-        // waits for nobody. A slow laptop reads a token in 2 ms and writes
-        // one in 10, so this is far outside what a slow machine explains.
-        if (m->may_drop && m->n_threads > 1 && llama_time_us() - t_step > 80000 + 8000 * (int64_t) count) {
-            m->n_threads = 1;
-            llama_set_n_threads(m->ctx, 1, 1);
-        }
+        const int32_t status = run_step(m, count);
         if (status != 0) {
             return status;
         }
@@ -176,6 +198,11 @@ static bool room_for(mk_model *m, int32_t needed) {
     m->ctx = llama_init_from_model(m->model, cp);
     if (m->ctx == nullptr) {
         return false;
+    }
+    // The memory of LFM2.5 cannot give back half a step, so there a slow one
+    // runs to its end and only the next ones are on one thread.
+    if (!llama_model_is_recurrent(m->model) && !llama_model_is_hybrid(m->model)) {
+        llama_set_abort_callback(m->ctx, too_late, m);
     }
     m->batch = llama_batch_ext_init(m->ctx);
     return m->batch != nullptr;
@@ -264,6 +291,7 @@ mk_model *mk_load(const char *path, int32_t n_ctx, int32_t kv_q8, char *err, siz
     m->n_ctx_min = n_ctx;
     m->n_threads = 1;
     m->may_drop = false;
+    m->deadline = 0;
     m->kv_q8 = kv_q8 != 0;
     m->ctx = nullptr;
     m->batch = nullptr;

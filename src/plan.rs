@@ -379,6 +379,17 @@ pub fn save(paths: &Paths, plan: &Plan) -> Result<(), String> {
         .map_err(|e| format!("could not save the plan: {e}"))
 }
 
+/// Drops every saved plan but this one. The folder stays, because another
+/// Makase may be about to put its own plan in it.
+pub fn drop_others(paths: &Paths, id: &str) {
+    let kept = paths.pending(id);
+    for entry in std::fs::read_dir(paths.state_dir.join("pending")).into_iter().flatten().flatten() {
+        if entry.path() != kept {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 pub fn load(paths: &Paths, id: &str) -> Result<Plan, String> {
     if !valid_id(id) {
         return Err("that is not a plan id".into());
@@ -765,5 +776,31 @@ mod tests {
         }
         let err = build_on(OMARCHY_4_5, &[cmd("menu summon setup.monitors")], &sys, &with_menu(MENU_4_6)).unwrap_err();
         assert_eq!(err, "this Omarchy version has no menu entry Setup > Monitors");
+    }
+
+    #[test]
+    fn plans_saved_at_once_do_not_get_in_each_others_way() {
+        let (sys, paths) = (FakeSystem::default(), temp_paths());
+        let one = plan_of(&[cmd("bar position top")], &sys, &paths);
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                let (one, paths) = (&one, &paths);
+                scope.spawn(move || {
+                    for n in 0..100 {
+                        let plan = Plan {
+                            id: format!("{thread}a{n}"),
+                            ..one.clone()
+                        };
+                        save(paths, &plan).unwrap();
+                        drop_others(paths, &plan.id);
+                    }
+                });
+            }
+        });
+        // One at a time, only the last one is left.
+        save(&paths, &one).unwrap();
+        drop_others(&paths, &one.id);
+        assert_eq!(load(&paths, &one.id).unwrap().summary, one.summary);
+        assert_eq!(std::fs::read_dir(paths.pending("x").parent().unwrap()).unwrap().count(), 1);
     }
 }

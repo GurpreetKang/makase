@@ -29,6 +29,7 @@ Your files:
 - An undo that fails halfway remembers what is left, and the next undo carries on there.
 - A volume change that fails halfway puts the old volume back.
 - A change that cannot be written to the undo history is taken back at once. It used to stay, with an error and no undo. A line of that history cut off by a crash no longer takes the next change with it.
+- Two requests at the same moment no longer delete each other's plan.
 
 The model file:
 
@@ -36,7 +37,7 @@ The model file:
 
 Speed:
 
-- A busy machine no longer stalls a request. Held to four CPUs with another program on one of them, 0.4.2 did not finish four requests in 40 seconds. This took 32 ms for each, and 0.4 seconds with 16 programs on the four. Makase now looks at how many CPUs are free and uses no more threads than that. On an idle machine it is as fast as before.
+- A busy machine no longer stalls a request. Held to four CPUs with another program on one of them, 0.4.2 did not finish four requests in 40 seconds. This took 32 ms for each, and 0.4 seconds with 16 programs on the four. Makase now looks at how many CPUs are free and uses no more threads than that. A step that still takes too long is stopped and done again on one thread. On an idle machine it is as fast as before.
 
 No request in the test files that 0.4.2 got right is wrong now. The model is the one from 0.4.0, so an update downloads nothing. Nobody has typed into this version on a real desktop yet, on 4.5 or 4.6. New in the tests is one that types into the real text box with real key events.
 

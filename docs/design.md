@@ -438,7 +438,7 @@ The `llama` feature needs cmake and a C++ compiler. It expects llama.cpp at `ven
 | `MAKASE_CPU=native` | At build time, compile for this CPU instead of plain AVX2 on x86-64 or plain ARMv8-A on aarch64 |
 | `MAKASE_REPACK=on` | At build time, let llama.cpp repack 4-bit weights when it loads them. See below |
 
-The model's threads wait for each other by spinning. On a machine where every CPU has work, a waiting thread takes the CPU from the one it waits for. On 14 CPUs with a load of 29, a request at 8 threads took 17 to 29 seconds and one at a single thread took 0.1 s. So `src/threads.rs` counts the threads that want a CPU before each request and takes no more than are left. If one step still takes far too long, the shim moves the rest of the reply to one thread.
+The model's threads wait for each other by spinning. On a machine where every CPU has work, a waiting thread takes the CPU from the one it waits for. On 14 CPUs with a load of 29, a request at 8 threads took 17 to 29 seconds and one at a single thread took 0.1 s. So `src/threads.rs` counts the threads that want a CPU before each request and takes no more than are left. If a step still takes far too long, the shim stops it, does it again on one thread and stays there for the rest of the reply. Four requests that start in the same instant need that, because each of them finds the machine idle.
 
 Measured on a Linux machine with the x86-64 builds, both held to four CPUs with `taskset`, beside programs that never pause. The times are the median and the worst of 24 requests. 0.4.2 ran on 4 threads and got one try at four requests.
 

@@ -583,9 +583,9 @@ fn outcome(actions: &[Action], catalog: &Catalog, sys: &dyn System) -> Result<se
         Outcome::Question(text) => json!({ "event": "question", "text": text }),
         Outcome::Handoff(reason) => json!({ "event": "handoff", "reason": reason }),
         Outcome::Plan(plan) => {
-            // Only the plan on screen can be applied. Older ones are dropped.
-            let _ = std::fs::remove_dir_all(paths.state_dir.join("pending"));
             plan::save(&paths, &plan)?;
+            // Only the plan on screen can be applied.
+            plan::drop_others(&paths, &plan.id);
             proposal(&plan, false)
         }
     })

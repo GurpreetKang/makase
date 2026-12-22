@@ -111,6 +111,21 @@ check "a changed file of the same size is not loaded" wants_model
 cp "$given" "$model"
 check "the right one is" answers
 
+echo "Several that start at once after an update"
+together() { # every one of them finds a file others can read, and no stamp
+  local round n
+  for round in $(seq 25); do
+    rm -f "$model.sha256" "$work"/together.*
+    chmod 644 "$model"
+    for n in 1 2 3 4; do ask "move the bar to the bottom" > "$work/together.$round.$n" & done
+    "$makase" setup --auto --json > /dev/null 2>&1 &
+    wait
+    [ "$(cat "$work"/together.* | grep -c '"event":"proposal"')" = 4 ] || return 1
+  done
+}
+check "all of them answer" together
+check "and none starts a download" no_download
+
 echo "Omarchy 4.6 under it"
 cp "$renamed" "$work/commands.json"
 echo 4.6.0 > "$work/version"

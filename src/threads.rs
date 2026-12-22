@@ -9,8 +9,9 @@
 //!
 //! So each request looks at how much is running first, and takes no more
 //! threads than there are CPUs left. The shim has a second rule for a load
-//! that starts later: one step that takes far too long, and the rest of the
-//! reply runs on one thread.
+//! that starts later, such as another Makase in the same instant: a step that
+//! takes far too long is stopped and done again on one thread, and so is the
+//! rest of the reply.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
