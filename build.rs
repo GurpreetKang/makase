@@ -93,6 +93,9 @@ mod llama {
             "-DCMAKE_BUILD_TYPE=Release",
             "-DBUILD_SHARED_LIBS=OFF",
             "-DGGML_OPENMP=OFF",
+            // On by default on macOS only, as a library this file does not
+            // link. The build passed and the program died on the first request.
+            "-DGGML_BLAS=OFF",
             "-DGGML_CUDA=OFF",
             "-DGGML_METAL=OFF",
             "-DGGML_VULKAN=OFF",
