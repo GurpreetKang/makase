@@ -131,7 +131,7 @@ fn stamped(model: &Path, mark: &Mark) -> Option<String> {
 fn is_model(model: &Path, sha: &str, bytes: u64, trust_stamp: bool) -> bool {
     let Some(Ok(closed_dir)) = model.parent().map(cache::check_dir) else { return false };
     let Ok((file, closed_file)) = cache::open(model) else { return false };
-    let Ok(mark) = Mark::of(&file) else { return false };
+    let Ok(mut mark) = Mark::of(&file) else { return false };
     if mark.size != bytes {
         return false;
     }
@@ -140,15 +140,23 @@ fn is_model(model: &Path, sha: &str, bytes: u64, trust_stamp: bool) -> bool {
             return known == sha;
         }
     }
-    match hash_of(&file) {
-        // Nothing may have been written while the hash was being worked out.
-        Ok(hash) if Mark::of(&file).is_ok_and(|after| after == mark) => {
+    // Nothing may have been written while the hash was being worked out. A
+    // second Makase that starts at the same moment closes the file to others,
+    // which looks the same from here, so it is read again and not given up on.
+    for _ in 0..HASH_TRIES {
+        let Ok(hash) = hash_of(&file) else { return false };
+        let Ok(after) = Mark::of(&file) else { return false };
+        if after == mark {
             write_stamp(model, &hash, &mark);
-            hash == sha
+            return hash == sha;
         }
-        _ => false,
+        mark = after;
     }
+    false
 }
+
+/// How often a model that changes while it is read is read again.
+const HASH_TRIES: usize = 4;
 
 fn megabytes(bytes: u64) -> u64 {
     bytes / 1_000_000
@@ -1138,6 +1146,28 @@ mod tests {
         std::fs::write(&target, vec![6u8; bytes as usize]).unwrap();
         std::fs::File::options().write(true).open(&target).unwrap().set_modified(time).unwrap();
         assert!(!is_model(&target, &sha, bytes, true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_model_closed_to_others_while_it_is_read_is_still_the_model() {
+        // Two that start together after an update both find a file others can
+        // read. The one that closes it changes it under the other.
+        let (dir, target, sha, bytes) = cached("together");
+        let _ = std::fs::remove_file(stamp_path(&target));
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..3 {
+                    std::thread::sleep(Duration::from_millis(3));
+                    chmod(&target, 0o600);
+                }
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                assert!(is_model(&target, &sha, bytes, false));
+            }
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 

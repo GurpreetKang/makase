@@ -61,8 +61,9 @@ const QUOTE: &str = r#""\"""#;
 
 /// A whole number, also one out of range. With only the numbers in range on
 /// offer, "text size 100" came back as 10. This way the model copies the 100
-/// and the planner refuses it with the range.
-const NUMBER: &str = "n3 ::= [1-9] [0-9]{0,2} | \"0\"\n";
+/// and the planner refuses it with the range. No range reaches 1,000, so four
+/// digits are enough to tell that a longer number is out of it.
+const NUMBER: &str = "n4 ::= [1-9] [0-9]{0,3} | \"0\"\n";
 
 /// Unquoted alternatives, for text that sits inside a longer JSON string.
 fn named<S: AsRef<str>>(words: &[S]) -> String {
@@ -75,10 +76,10 @@ fn arg(spec: &Arg, lists: &Lists, hints: &Hints) -> Option<String> {
     Some(match spec {
         Arg::OneOf(choices) => one_of(choices),
         Arg::Int { .. } => "int".into(),
-        Arg::IntOr { word, .. } => format!("( {QUOTE} n3 {QUOTE} | {} )", json_word(word)),
+        Arg::IntOr { word, .. } => format!("( {QUOTE} n4 {QUOTE} | {} )", json_word(word)),
         Arg::PercentOr(words) => {
             let fixed: Vec<String> = words.iter().map(|w| json_word(w)).collect();
-            format!("( {QUOTE} n3 \"%\" {QUOTE} | {} )", fixed.join(" | "))
+            format!("( {QUOTE} n4 \"%\" {QUOTE} | {} )", fixed.join(" | "))
         }
         // Copied from the request as well: any run of its words.
         Arg::Free { .. } => return copied(hints).map(|_| format!("{QUOTE} msg {QUOTE}")),
@@ -292,7 +293,7 @@ impl StaticGrammar {
         let layouts: Vec<&str> = LAYOUTS.iter().map(|(name, _, _)| *name).collect();
         g.push_str(&format!("vlayout ::= [+-]? {}\n", named(&layouts)));
         g.push_str("vtime ::= [1-9] [0-9]{0,3} [smh]\n");
-        g.push_str("vpct ::= ( \"up \" | \"down \" )? n3 \"%\"\n");
+        g.push_str("vpct ::= ( \"up \" | \"down \" )? n4 \"%\"\n");
         g.push_str(NUMBER);
         g.push_str(&format!("ask ::= {} {} {end}\n", lit("{\"ask\":\""), named(QUESTIONS)));
         g.push_str(&format!("handoff ::= {} {} {end}\n", lit("{\"handoff\":\""), named(REASONS)));
@@ -397,8 +398,8 @@ mod compact {
         Some(match spec {
             Arg::OneOf(choices) => named(choices),
             Arg::Int { .. } => "int".into(),
-            Arg::IntOr { word, .. } => format!("( n3 | {} )", lit(word)),
-            Arg::PercentOr(words) => format!("( n3 \"%\" | {} )", words.iter().map(|w| lit(w)).collect::<Vec<_>>().join(" | ")),
+            Arg::IntOr { word, .. } => format!("( n4 | {} )", lit(word)),
+            Arg::PercentOr(words) => format!("( n4 \"%\" | {} )", words.iter().map(|w| lit(w)).collect::<Vec<_>>().join(" | ")),
             Arg::Free { .. } => return copied_plain(hints).map(|_| "msg".to_string()),
             Arg::Listed(list) => return offered(lists.get(*list)),
             Arg::Id if hints.ids.is_empty() => return None,
@@ -492,7 +493,7 @@ mod compact {
         let layouts: Vec<&str> = LAYOUTS.iter().map(|(name, _, _)| *name).collect();
         g.push_str(&format!("vlayout ::= [+-]? {}\n", named(&layouts)));
         g.push_str("vtime ::= [1-9] [0-9]{0,3} [smh]\n");
-        g.push_str("vpct ::= ( \"up \" | \"down \" )? n3 \"%\"\n");
+        g.push_str("vpct ::= ( \"up \" | \"down \" )? n4 \"%\"\n");
         g.push_str(NUMBER);
         g.push_str(&format!("ask ::= \"Q\" {}\n", numbers(QUESTIONS.len())));
         g.push_str(&format!("handoff ::= \"H\" {}\n", numbers(REASONS.len())));
@@ -658,12 +659,12 @@ mod tests {
         for version in 1..=2 {
             let g = StaticGrammar::of(version, &lists(), &|_| true).for_request(&Hints::default());
             assert!(g.contains(NUMBER), "version {version}");
-            assert_eq!(g.matches("n3 ::=").count(), 1);
-            assert!(g.contains("vpct ::= ( \"up \" | \"down \" )? n3 \"%\"\n"));
+            assert_eq!(g.matches("n4 ::=").count(), 1);
+            assert!(g.contains("vpct ::= ( \"up \" | \"down \" )? n4 \"%\"\n"));
         }
         let g = build(&lists(), &|_| true, &Hints::default());
-        assert!(g.contains(r#"( "\"" n3 "\"" | "\"reset\"" )"#));
-        assert!(g.contains(r#"( "\"" n3 "%" "\"" | "\"+10%\"" | "\"10%-\"" )"#));
+        assert!(g.contains(r#"( "\"" n4 "\"" | "\"reset\"" )"#));
+        assert!(g.contains(r#"( "\"" n4 "%" "\"" | "\"+10%\"" | "\"10%-\"" )"#));
     }
 
     #[test]

@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 /// A link is followed and the file behind it replaced, because many people
 /// keep their config in a dotfiles folder and link to it from `~/.config`.
 /// The file keeps its permissions.
+///
+/// Where the folder does not take a second file, or the file is a mount of its
+/// own, the text is written into the file as it is.
 pub fn replace(path: &Path, text: &str) -> io::Result<()> {
     let real = std::fs::canonicalize(path)?;
     let meta = std::fs::metadata(&real)?;
@@ -23,8 +26,28 @@ pub fn replace(path: &Path, text: &str) -> io::Result<()> {
     }
     let fresh = beside(&real)?;
     let written = write_new(&fresh, text, meta.permissions()).and_then(|()| std::fs::rename(&fresh, &real));
+    match written {
+        Err(why) => {
+            let _ = std::fs::remove_file(&fresh);
+            if why.kind() == io::ErrorKind::PermissionDenied || why.raw_os_error() == Some(EBUSY) {
+                write_in_place(&real, text)
+            } else {
+                Err(why)
+            }
+        }
+        done => done,
+    }
+}
+
+/// What renaming over a mounted file fails with, on Linux and macOS.
+const EBUSY: i32 = 16;
+
+/// The old text goes back if the new one does not fit.
+fn write_in_place(real: &Path, text: &str) -> io::Result<()> {
+    let old = std::fs::read(real)?;
+    let written = std::fs::write(real, text);
     if written.is_err() {
-        let _ = std::fs::remove_file(&fresh);
+        let _ = std::fs::write(real, old);
     }
     written
 }
@@ -91,6 +114,20 @@ mod tests {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
         assert!(replace(&file, "new").is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "old");
+        assert_eq!(names(&dir), ["input.lua"]);
+    }
+
+    #[test]
+    fn a_folder_that_takes_no_new_file_is_no_obstacle() {
+        let dir = temp_paths().hypr_dir;
+        let file = dir.join("input.lua");
+        std::fs::write(&file, "old").unwrap();
+        let mode = |mode| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o555);
+        let written = replace(&file, "new");
+        mode(0o755);
+        written.unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
         assert_eq!(names(&dir), ["input.lua"]);
     }
 

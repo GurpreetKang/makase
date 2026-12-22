@@ -15,8 +15,8 @@ What you type:
 
 - A request in capitals is understood. Of 752 test requests typed that way 0.4.2 missed 151, and this misses 9.
 - Two swapped letters in a longer word are put right before the model reads it.
-- The time of a reminder is worked out from your words, not by the model. "In an hour and 15 minutes" is 75 minutes, where it was 90. The plan says "Remind me in 1 hour 15 minutes". A time of more than 24 hours is refused, where "30 hours" was 30 minutes.
-- "Volume 250" is refused with the range, where it was 25%. The same goes for brightness, text size, and scaling steps and Wi-Fi bands that do not exist.
+- The time of a reminder is worked out from your words, not by the model. "In an hour and 15 minutes" is 75 minutes, where it was 90, and "1,5 hours" is 90 minutes. The plan says "Remind me in 1 hour 15 minutes". A time of more than 24 hours is refused, where "30 hours" was 30 minutes.
+- "Volume 250" is refused with the range, where it was 25%, and so is "volume 1000", where it was 100%. The same goes for brightness, text size, and scaling steps and Wi-Fi bands that do not exist.
 
 Enter:
 
@@ -28,10 +28,11 @@ Your files:
 - A config file is written beside the old one and put in its place whole, so a full disk cannot leave half a file. A Lua file that no longer loads after the change is put back.
 - An undo that fails halfway remembers what is left, and the next undo carries on there.
 - A volume change that fails halfway puts the old volume back.
+- A change that cannot be written to the undo history is taken back at once. It used to stay, with an error and no undo. A line of that history cut off by a crash no longer takes the next change with it.
 
 The model file:
 
-- The folder of the model belongs to you alone. It is closed to other users, may not be a link, and neither may the files in it. The checksum is worked out again whenever the file, the folder or the note beside it could have been changed by someone else. The first request after this update does that once.
+- The folder of the model belongs to you alone. It is closed to other users, may not be a link, and neither may the files in it. If you had linked it to another place, Makase asks for a real folder there. The checksum is worked out again whenever the file, the folder or the note beside it could have been changed by someone else. The first request after this update does that once.
 
 Speed:
 

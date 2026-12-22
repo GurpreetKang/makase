@@ -333,16 +333,24 @@ pub fn apply(plan: &Plan, sys: &dyn System, paths: &Paths) -> Result<Applied, St
             }
         }
     }
-    let undoable = !undo.is_empty() && undo.iter().all(|u| *u != Undo::None);
-    journal::record_applied(
-        paths,
-        Entry {
-            id: plan.id.clone(),
-            at: journal::now(),
-            summary: plan.summary.clone(),
-            undo,
-        },
-    )?;
+    let mut undoable = !undo.is_empty() && undo.iter().all(|u| *u != Undo::None);
+    let entry = Entry {
+        id: plan.id.clone(),
+        at: journal::now(),
+        summary: plan.summary.clone(),
+        undo,
+    };
+    if let Err(why) = journal::record_applied(paths, entry.clone()) {
+        // A change nobody can undo later is taken back now. One that cannot
+        // be taken back has happened, and is not reported as a failure.
+        if undoable {
+            return Err(match roll_back(&entry.undo, sys).result {
+                Ok(()) => format!("{why}. The change was undone"),
+                Err(_) => format!("{why}. The change was made and cannot be undone from here"),
+            });
+        }
+        undoable = false;
+    }
     Ok(Applied {
         summary: plan.summary.clone(),
         undoable,
@@ -851,6 +859,20 @@ mod tests {
         }
         std::fs::write(paths.bindings(), "-- mine\n").unwrap();
         assert!(apply(&plan_for("k4", bind_action(), &sys), &sys, &paths).unwrap().undoable);
+    }
+
+    #[test]
+    fn a_change_that_cannot_be_recorded_is_taken_back() {
+        let (sys, paths) = (FakeSystem::default(), temp_paths());
+        std::fs::write(paths.bindings(), "-- mine\n").unwrap();
+        // Nothing can be written to a folder.
+        std::fs::create_dir_all(paths.journal()).unwrap();
+        let why = apply(&plan_for("j1", bind_action(), &sys), &sys, &paths).err().unwrap();
+        assert!(why.ends_with("The change was undone"), "{why}");
+        assert_eq!(read(paths.bindings()), "-- mine\n");
+        // This one has happened, and there is no way back from it.
+        assert!(!apply(&plan_for("j2", cmd("system lock"), &sys), &sys, &paths).unwrap().undoable);
+        assert!(sys.ran("omarchy system lock"));
     }
 
     #[cfg(unix)]

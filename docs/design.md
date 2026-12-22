@@ -121,11 +121,11 @@ The model was trained on requests in lower case with few typing slips, and it co
 
 - A request in capitals, or With Every Word Capitalized, is read in lower case. A path or a web address keeps its case.
 - Two swapped letters are put back when that makes exactly one common word, so "the rihgt" is the right. It looks only at words of five letters and more. It leaves alone any word the training requests use, paths, addresses, key chords, and the names of installed themes and fonts. A missing or an extra letter is left to the model, because there one real name often becomes another. `train/words.py` writes the word list.
-- The time of a reminder comes from the request's own words: "an hour and 15 minutes", "2h30m", "half an hour", "a couple of hours". It has to be whole minutes, from 1 to 1,440. When two times are there and the model's number is neither, Makase asks.
+- The time of a reminder comes from the request's own words: "an hour and 15 minutes", "1 hour thirty", "1,5 hours", "2h30m", "half an hour", "a couple of hours". A bare "in 5" is 5 minutes. It has to be whole minutes, from 1 to 1,440. When two times are there and the model's number is neither, Makase asks.
 
 What a reply copies out of the request, such as a reminder's message or the name of a picture, is copied from what was typed and not from the version the model read.
 
-The grammar lets the model write a number that is out of range, and the planner refuses it with the range. With only the allowed numbers on offer, "volume 250" came back as 25%. A value that is one of a few numbers, such as a scaling step, is refused with the list when the request names another number.
+The grammar lets the model write a number that is out of range, and the planner refuses it with the range. With only the allowed numbers on offer, "volume 250" came back as 25%. A value that is one of a few numbers, such as a scaling step, is refused with the list when the request names another number that no other part of the reply uses. The model stops at three digits, so "volume 1000" would still be 100%. The number is made whole again before the planner sees it.
 
 On 752 hand-written requests typed in capitals 0.4.2 missed 151 and this misses 9. On 474 of them with two letters swapped it was 94 and is 19. The requests as they were written give the same replies as before.
 

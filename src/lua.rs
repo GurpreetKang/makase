@@ -17,13 +17,15 @@ use std::path::Path;
 /// not load.
 pub fn room_for_a_line(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
-    let mut at = 0;
+    // Some editors put this mark at the start of a file, and Lua skips it.
+    let first = if text.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
+    let mut at = first;
     // Open blocks and brackets.
     let mut depth = 0usize;
     let mut last_return = None;
     // Lua skips a first line that starts with `#`.
-    if bytes.first() == Some(&b'#') {
-        at = line_end(bytes, 0);
+    if bytes.get(first) == Some(&b'#') {
+        at = line_end(bytes, first);
     }
     while let Some(&byte) = bytes.get(at) {
         match byte {
@@ -68,7 +70,7 @@ pub fn room_for_a_line(text: &str) -> Option<usize> {
     }
     let Some(at) = last_return else { return Some(text.len()) };
     // With nothing but space in front of it, the whole line moves down.
-    let start = text[..at].rfind('\n').map_or(0, |newline| newline + 1);
+    let start = text[..at].rfind('\n').map_or(first, |newline| newline + 1);
     Some(if text[start..at].trim().is_empty() { start } else { at })
 }
 
@@ -164,6 +166,13 @@ mod tests {
     /// `text` with `NEW` on a line of its own where the reader puts it.
     fn placed(text: &str) -> Option<String> {
         room_for_a_line(text).map(|at| format!("{}NEW\n{}", &text[..at], &text[at..]))
+    }
+
+    #[test]
+    fn a_mark_at_the_start_of_the_file_stays_there() {
+        assert_eq!(placed("\u{feff}return {}\n").unwrap(), "\u{feff}NEW\nreturn {}\n");
+        assert_eq!(placed("\u{feff}-- mine\nreturn {}\n").unwrap(), "\u{feff}-- mine\nNEW\nreturn {}\n");
+        assert_eq!(placed("\u{feff}x = 1\n").unwrap(), "\u{feff}x = 1\nNEW\n");
     }
 
     #[test]

@@ -5,8 +5,8 @@
 
 use crate::system::{open_private, private_dir, Paths};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -55,7 +55,23 @@ fn append(paths: &Paths, record: &Record) -> Result<(), String> {
     private_dir(&paths.state_dir).map_err(|e| e.to_string())?;
     let mut file = open_private(&paths.journal(), true).map_err(|e| format!("could not open the journal: {e}"))?;
     let line = serde_json::to_string(record).map_err(|e| e.to_string())?;
-    writeln!(file, "{line}").map_err(|e| format!("could not write the journal: {e}"))
+    // After a line that was cut off this one starts on a line of its own, or
+    // it would be lost along with it.
+    let start = if ends_mid_line(&paths.journal()) { "\n" } else { "" };
+    file.write_all(format!("{start}{line}\n").as_bytes())
+        .map_err(|e| format!("could not write the journal: {e}"))
+}
+
+fn ends_mid_line(path: &Path) -> bool {
+    let last = || -> std::io::Result<u8> {
+        let mut file = std::fs::File::open(path)?;
+        file.seek(SeekFrom::End(-1))?;
+        let mut byte = [0];
+        file.read_exact(&mut byte)?;
+        Ok(byte[0])
+    };
+    // An empty file has no last byte.
+    last().is_ok_and(|byte| byte != b'\n')
 }
 
 pub fn record_applied(paths: &Paths, entry: Entry) -> Result<(), String> {
@@ -201,5 +217,12 @@ mod tests {
             .write_all(b"{\"record\":\"appl")
             .unwrap();
         assert_eq!(last_change(&paths).unwrap().id, "a");
+        // The change after it is not lost with it, and neither is the next.
+        record_applied(&paths, entry("b")).unwrap();
+        assert_eq!(last_change(&paths).unwrap().id, "b");
+        record_undone(&paths, "b").unwrap();
+        assert_eq!(last_change(&paths).unwrap().id, "a");
+        let text = std::fs::read_to_string(paths.journal()).unwrap();
+        assert_eq!(text.lines().count(), 4, "no empty lines: {text}");
     }
 }

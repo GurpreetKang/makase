@@ -53,10 +53,12 @@ impl Request {
         let settled = |action| settle_webapp(self.hints.tidy(action), self.hints.says_terminal(), dirs);
         let mut actions: Vec<Action> = actions.into_iter().map(settled).collect();
         self.settle_reminders(&mut actions)?;
-        for action in &actions {
-            self.check_choice(action)?;
+        for (at, action) in actions.iter().enumerate() {
+            let others: Vec<&Action> = actions[..at].iter().chain(&actions[at + 1..]).collect();
+            self.check_choice(action, &others)?;
         }
         for action in &mut actions {
+            self.complete(action);
             if let Action::Cmd { argv } = action {
                 self.restore(argv);
             }
@@ -64,11 +66,45 @@ impl Request {
         Ok(actions)
     }
 
+    /// The model stops at 100 when it copies "volume 1000", as no value it was
+    /// trained on is longer. The whole number goes back in, and the planner
+    /// refuses it with the range.
+    fn complete(&self, action: &mut Action) {
+        let said = numbers(&self.text);
+        let whole = |value: &str| -> Option<String> {
+            let start = value.find(|c: char| c.is_ascii_digit())?;
+            let digits: String = value[start..].chars().take_while(char::is_ascii_digit).collect();
+            if said.iter().any(|n| n.to_string() == digits) {
+                return None;
+            }
+            let long = said.iter().find(|n| n.fract() == 0.0 && **n >= 1000.0 && n.to_string().starts_with(&digits))?;
+            Some(value.replacen(&digits, &long.to_string(), 1))
+        };
+        match action {
+            Action::Cmd { argv } => {
+                let Some(rule) = policy::find(argv) else { return };
+                for (value, spec) in argv[rule.prefix.len()..].iter_mut().zip(rule.args) {
+                    // A reminder's time has been worked out already.
+                    if matches!(spec, Arg::IntOr { .. } | Arg::PercentOr(_)) {
+                        *value = whole(value).unwrap_or_else(|| value.clone());
+                    }
+                }
+            }
+            Action::Set { key, to } => {
+                if settings::find(key).is_some_and(|setting| matches!(setting.kind, Kind::Int { .. } | Kind::Percent)) {
+                    *to = whole(to).unwrap_or_else(|| to.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Some values are one of a few numbers, such as the scaling steps of a
     /// monitor. Asked for one that is not there, the model can only pick
     /// another, so "scaling 7" came back as 1.75. If the request has numbers
-    /// and the reply has none of them, the user gets the list instead.
-    fn check_choice(&self, action: &Action) -> Result<(), String> {
+    /// and the reply has none of them, the user gets the list instead. Numbers
+    /// that belong to the `others` in the reply say nothing about this one.
+    fn check_choice(&self, action: &Action, others: &[&Action]) -> Result<(), String> {
         let picked: Option<(&str, Vec<&str>)> = match action {
             Action::Cmd { argv } => policy::find(argv).and_then(|rule| {
                 let mut values = argv[rule.prefix.len()..].iter().zip(rule.args);
@@ -85,7 +121,15 @@ impl Request {
         };
         let Some((value, choices)) = picked else { return Ok(()) };
         let Ok(number) = value.parse::<f64>() else { return Ok(()) };
-        let said = numbers(&self.text);
+        let mut said = numbers(&self.text);
+        for used in others.iter().flat_map(|other| numbers_of(other)) {
+            match said.iter().position(|n| *n == used) {
+                Some(at) => said.remove(at),
+                // It came from a number written another way, such as 120
+                // minutes from "2 hours", so what is left may not be this one's.
+                None => return Ok(()),
+            };
+        }
         // 150% is 1.5.
         if said.is_empty() || said.iter().any(|n| *n == number || *n / 100.0 == number) {
             return Ok(());
@@ -174,6 +218,17 @@ impl Request {
             argv[1] = format!("{}", time.minutes);
         }
         Ok(())
+    }
+}
+
+/// The numbers in what an action sets.
+fn numbers_of(action: &Action) -> Vec<f64> {
+    let number = |word: &str| word.trim_start_matches(['+', '-']).trim_end_matches(['%', '-']).parse::<f64>().ok();
+    match action {
+        // A message can hold numbers too, and they are words of the request.
+        Action::Cmd { argv } => argv.iter().flat_map(|arg| arg.split(' ')).filter_map(number).collect(),
+        Action::Set { to, .. } => to.split(' ').filter_map(number).collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -270,21 +325,20 @@ fn tokens(text: &str) -> Vec<(Token, usize)> {
         }
         let mut rest = bare;
         while let Some(first) = rest.chars().next() {
-            let digit = |c: char| c.is_ascii_digit() || c == '.';
             let end = if first.is_ascii_digit() {
-                rest.find(|c| !digit(c)).unwrap_or(rest.len())
+                number_end(rest)
             } else if first.is_alphabetic() {
-                rest.find(|c: char| c.is_ascii_digit() || c == '-' || c == '.').unwrap_or(rest.len())
+                rest.find(|c: char| c.is_ascii_digit() || matches!(c, '-' | '.' | ',')).unwrap_or(rest.len())
             } else {
                 first.len_utf8()
             };
             let (piece, after) = rest.split_at(end);
             rest = after;
             if first.is_ascii_digit() {
-                out.push((piece.parse().map_or(Token::Stop, Token::Number), place));
+                out.push((number_in(piece).map_or(Token::Stop, Token::Number), place));
             } else if first.is_alphabetic() {
                 out.push((Token::Word(piece.to_lowercase()), place));
-            } else if first != '-' {
+            } else if first != '-' && first != ',' {
                 out.push((Token::Stop, place));
             }
         }
@@ -294,6 +348,28 @@ fn tokens(text: &str) -> Vec<(Token, usize)> {
         }
     }
     out
+}
+
+/// Where the number at the start of `text` ends. A comma is part of it when a
+/// digit follows, as in `1,5` and `1,000`.
+fn number_end(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let inside = |at: usize| match bytes[at] {
+        b',' => bytes.get(at + 1).is_some_and(u8::is_ascii_digit),
+        byte => byte.is_ascii_digit() || byte == b'.',
+    };
+    (0..bytes.len()).find(|&at| !inside(at)).unwrap_or(bytes.len())
+}
+
+/// `1.5`, `1,5` and `1,000`. Much of the world writes a comma where English
+/// has a point. Three digits after it are thousands.
+fn number_in(piece: &str) -> Option<f64> {
+    match piece.split_once(',') {
+        None => piece.parse().ok(),
+        Some((whole, rest)) if whole.contains('.') || rest.contains([',', '.']) => None,
+        Some((whole, rest)) if rest.len() == 3 && whole != "0" => format!("{whole}{rest}").parse().ok(),
+        Some((whole, rest)) => format!("{whole}.{rest}").parse().ok(),
+    }
 }
 
 fn small_number(word: &str) -> Option<f64> {
@@ -423,19 +499,38 @@ impl Reader<'_> {
         Some((n * size, size))
     }
 
+    /// "1 hour 30" and "an hour and fifteen" leave the minutes to the reader.
+    fn bare_minutes(&mut self) -> Option<f64> {
+        let start = self.at;
+        let article = matches!(self.word(0), "a" | "an");
+        let n = self.number().filter(|n| !article && n.fract() == 0.0 && *n < 60.0);
+        if n.is_none() || !self.at_an_end() {
+            self.at = start;
+            return None;
+        }
+        n
+    }
+
+    /// Whether what comes next cannot be something the number before counts.
+    fn at_an_end(&self) -> bool {
+        match self.tokens.get(self.at) {
+            Some((Token::Word(word), _)) => matches!(word.as_str(), "to" | "for" | "about" | "that"),
+            Some((Token::Number(_), _)) => false,
+            Some((Token::Stop, _)) | None => true,
+        }
+    }
+
     /// Parts that get smaller are one length: `1 hour and 20 minutes`.
     fn length(&mut self) -> Option<f64> {
         let (mut total, mut size) = self.part()?;
         loop {
             let before = self.at;
-            // "1 hour 30" leaves the minutes to the reader.
-            if let (true, Some((Token::Number(n), _)), "" | "to" | "for" | "about") = (size == 60.0, self.tokens.get(self.at), self.word(1)) {
-                if n.fract() == 0.0 && *n < 60.0 && !matches!(self.tokens.get(self.at + 1), Some((Token::Number(_), _))) {
-                    self.at += 1;
-                    return Some(total + n);
+            let _ = self.eat("and");
+            if size == 60.0 {
+                if let Some(minutes) = self.bare_minutes() {
+                    return Some(total + minutes);
                 }
             }
-            let _ = self.eat("and");
             match self.part() {
                 Some((more, smaller)) if smaller < size => {
                     total += more;
@@ -461,9 +556,19 @@ fn times(text: &str) -> (Vec<Length>, Vec<f64>) {
         let from = reader.at;
         let Some(minutes) = reader.length() else {
             reader.at = from;
+            // "a" is one of something, and not a number the model copies.
+            let article = matches!(&tokens[from].0, Token::Word(word) if word == "a" || word == "an");
+            let after_in = from > 0 && matches!(&tokens[from - 1].0, Token::Word(word) if word == "in" || word == "after");
             match reader.number() {
-                // "a" is one of something, and not a number the model copies.
-                Some(n) => loose.extend((!matches!(&tokens[from].0, Token::Word(word) if word == "a" || word == "an")).then_some(n)),
+                Some(_) if article => {}
+                // "in 5 to call Sam" is in 5 minutes.
+                Some(n) if after_in && n.fract() == 0.0 && reader.at_an_end() => said.push(Length {
+                    minutes: n,
+                    start: tokens[from].1,
+                    end: tokens[reader.at - 1].1 + 1,
+                    after_in,
+                }),
+                Some(n) => loose.push(n),
                 None => reader.at = from + 1,
             }
             continue;
@@ -744,6 +849,27 @@ mod tests {
             ("IN 20 MINS", 20.0),
             ("in 90 seconds", 1.5),
             ("in 0 minutes", 0.0),
+            // A comma where English has a point.
+            ("in 1,5 hours", 90.0),
+            ("in 0,5 hours", 30.0),
+            ("in 1,25h", 75.0),
+            ("in 2,5 minutes", 2.5),
+            ("in 1,000 minutes", 1000.0),
+            ("in 2 hours,30 minutes", 150.0),
+            ("in 20,", 20.0),
+            // The minutes without their unit.
+            ("in an hour and 15", 75.0),
+            ("in an hour and thirty", 90.0),
+            ("in 1 hour thirty", 90.0),
+            ("in 1 hour forty-five", 105.0),
+            ("in 1 hour forty five to stretch", 105.0),
+            ("in an hour and 15 to stretch", 75.0),
+            ("in 1 hour 30 that the train leaves", 90.0),
+            ("in 5", 5.0),
+            ("in thirty to eat", 30.0),
+            // Numbers that count something else.
+            ("in an hour and three friends come", 60.0),
+            ("in an hour and a", 60.0),
         ] {
             assert_eq!(minutes(typed), [wanted], "{typed}");
         }
@@ -756,7 +882,11 @@ mod tests {
             "at 5pm",
             "at 14:30",
             "in 1:30",
-            "in 5",
+            "in 5 colors",
+            "in 1.5",
+            "in 1.000,5 hours",
+            "in 1,000,000 hours",
+            "in a",
             "in a few minutes",
             "every 20 minutes",
             "10 minutes before the call",
@@ -796,6 +926,19 @@ mod tests {
             ("remind me to stretch in 3 hours", ["3", "stretch in 3 hours"], "180 stretch in 3 hours"),
             // Nothing here can be read without it.
             ("remind me in 5 to check the oven", ["5", "check the oven"], "5 check the oven"),
+            // The first time has no unit and the second is in the message.
+            (
+                "remind me in 5 that the train leaves in 20 minutes",
+                ["5", "the train leaves in 20 minutes"],
+                "5 the train leaves in 20 minutes",
+            ),
+            ("remind me in 5 that the train leaves in 20 minutes", ["5", "the train leaves"], "5 the train leaves"),
+            (
+                "remind me in 30 to join the call in 1 hour",
+                ["30", "join the call in 1 hour"],
+                "30 join the call in 1 hour",
+            ),
+            ("remind me in 1,5 hours to call mom", ["15", "call mom"], "90 call mom"),
             ("remind me in a few minutes to stretch", ["5", "stretch"], "5 stretch"),
         ] {
             assert_eq!(reminders(typed, &[&model]), [wanted], "{typed}");
@@ -824,12 +967,14 @@ mod tests {
     fn two_reminders_get_their_own_times() {
         let two = "remind me in 1 hour to eat and in 2 hours to sleep";
         assert_eq!(reminders(two, &[&["1", "eat"], &["2", "sleep"]]), ["60 eat", "120 sleep"]);
-        // The second time has no unit, so the model's numbers are used, and
-        // both are in the request.
+        // The second time has no unit, and is in minutes like the first.
         let short = "remind me in 5 minutes to stretch and in 30 to eat";
         assert_eq!(reminders(short, &[&["5", "stretch"], &["30", "eat"]]), ["5 stretch", "30 eat"]);
-        // One of these is in neither place.
-        assert_eq!(reminders(short, &[&["5", "stretch"], &["35", "eat"]]), ["ask"]);
+        assert_eq!(reminders(short, &[&["5", "stretch"], &["35", "eat"]]), ["5 stretch", "30 eat"]);
+        // Here the 30 may not be a time, so the model has to have copied it.
+        let shorter = "remind me in 5 minutes to stretch, 30 eat";
+        assert_eq!(reminders(shorter, &[&["5", "stretch"], &["30", "eat"]]), ["5 stretch", "30 eat"]);
+        assert_eq!(reminders(shorter, &[&["5", "stretch"], &["35", "eat"]]), ["ask"]);
         // One time for two things.
         let shared = "in 20 minutes remind me to eat and remind me to sleep";
         assert_eq!(reminders(shared, &[&["20", "eat"], &["20", "sleep"]]), ["20 eat", "20 sleep"]);
@@ -893,6 +1038,49 @@ mod tests {
         ] {
             assert_eq!(read(typed).settle(vec![action.clone()], &[]).unwrap(), [action], "{typed}");
         }
+    }
+
+    #[test]
+    fn a_number_the_model_cut_short_is_whole_again() {
+        let volume = |to: &str| Action::Set {
+            key: "audio.volume".into(),
+            to: to.into(),
+        };
+        let brightness = |to: &str| cmd(&["brightness", "display", to]);
+        for (typed, model, wanted) in [
+            ("set volume to 1000", volume("100%"), volume("1000%")),
+            ("turn the volume up by 1000%", volume("up 100%"), volume("up 1000%")),
+            ("volume 2500", volume("25%"), volume("2500%")),
+            ("brightness 1,000", brightness("100%"), brightness("1000%")),
+            // Copied right, or not from that number.
+            ("volume 100", volume("100%"), volume("100%")),
+            ("volume 100 and gaps 1000", volume("100%"), volume("100%")),
+            ("volume 40 in the year 4000", volume("40%"), volume("40%")),
+            ("volume full, 2000 songs", volume("100%"), volume("100%")),
+        ] {
+            assert_eq!(read(typed).settle(vec![model], &[]).unwrap(), [wanted], "{typed}");
+        }
+    }
+
+    #[test]
+    fn a_number_for_another_part_of_the_request_is_no_reason_to_refuse() {
+        let scale = |to: &str| cmd(&["hyprland", "monitor", "scaling", to]);
+        let set = |key: &str, to: &str| Action::Set { key: key.into(), to: to.into() };
+        for (typed, actions) in [
+            ("double the scaling and set the volume to 40", vec![scale("2"), set("audio.volume", "40%")]),
+            (
+                "turn on workspace swipe and set gaps to 10",
+                vec![set("gesture.workspace_swipe", "3"), set("general.gaps_in", "10")],
+            ),
+            // 120 is not in the request, so nothing is known about the 2.
+            ("double the scaling and remind me in 2 hours to eat", vec![scale("2"), cmd(&["reminder", "120", "eat"])]),
+            ("scale to 1,5", vec![scale("1.5")]),
+        ] {
+            assert_eq!(read(typed).settle(actions.clone(), &[]).unwrap(), actions, "{typed}");
+        }
+        // The 7 is nobody else's.
+        let both = vec![scale("1.75"), set("audio.volume", "40%")];
+        assert!(read("scaling 7 and volume 40").settle(both, &[]).is_err());
     }
 
     #[test]
