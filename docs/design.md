@@ -131,7 +131,7 @@ What a reply copies out of the request, such as a reminder's message or the name
 
 The grammar lets the model write a number that is out of range, and the planner refuses it with the range. With only the allowed numbers on offer, "volume 250" came back as 25%. A value that is one of a few numbers, such as a scaling step, is refused with the list when the request names another number that no other part of the reply uses. The model stops at three digits, so "volume 1000" would still be 100%. The number is made whole again before the planner sees it.
 
-On 752 hand-written requests typed in capitals 0.4.2 missed 151 and this misses 9. On 474 of them with two letters swapped it was 94 and is 19. The requests as they were written give the same replies as before.
+On 752 hand-written requests typed in capitals 0.4.2 missed 151 and this misses 3. On 474 of them with two letters swapped it was 94 and is 7. Typed as they were written, 0.4.2 missed 8 and this misses 3. The 0.4.2 numbers are from an x86-64 build and the new ones from an Apple CPU. The aarch64 Linux build misses 5 of the requests as written, where 0.4.2 missed 10 on the same machine.
 
 ### Slash commands
 
@@ -445,7 +445,7 @@ The `llama` feature needs cmake and a C++ compiler. It expects llama.cpp at `ven
 
 The model's threads wait for each other by spinning. On a machine where every CPU has work, a waiting thread takes the CPU from the one it waits for. On 14 CPUs with a load of 29, a request at 8 threads took 17 to 29 seconds and one at a single thread took 0.1 s. So `src/threads.rs` counts the threads that want a CPU before each request and takes no more than are left. If a step still takes far too long, the shim stops it, does it again on one thread and stays there for the rest of the reply. Four requests that start in the same instant need that, because each of them finds the machine idle.
 
-Measured on a Linux machine with the x86-64 builds, both held to four CPUs with `taskset`, beside programs that never pause. The times are the median and the worst of 24 requests. 0.4.2 ran on 4 threads and got one try at four requests.
+Measured on a Linux machine with the x86-64 builds, both held to four CPUs with `taskset`, beside programs that never pause. The times are the median and the worst of 24 requests. 0.4.2 ran on 4 threads and got one try at four requests. This was before [guessing ahead](#guessing-ahead), and has not been measured again since.
 
 | Busy programs | 0.4.3 median | 0.4.3 worst | 0.4.2 |
 |---|---|---|---|
@@ -479,6 +479,15 @@ The model writes a reply one token at a time and runs once for each, and that wa
 A guess never decides anything. The model still picks every token under the grammar. There is one catch: llama.cpp rounds a little differently when it reads several tokens at once, so two choices that are as good as tied could change places. When the first two allowed choices are that close, the shim drops the reply and writes it again one token at a time.
 
 A session also keeps what it has read of the last request. While you type, the next one starts with the same words, and only the new ones are read.
+
+How much it saves depends on what one more token in a run costs. These are 100 requests on four threads:
+
+| | Without | With | Runs of the model |
+|---|---|---|---|
+| Apple CPU, built for it | 30 ms | 23 ms | 10.1 to 4.0 |
+| aarch64 Linux release build, in a virtual machine | 64 ms | 61 ms | 10.1 to 4.0 |
+
+The release build for aarch64 uses no instruction beyond ARMv8.0, so reading a token costs it more than half of what a run does. The x86-64 build has not been measured.
 
 `tools/guess-check.py <binary>` runs every test set and a few hundred half-typed requests both ways and fails if one reply differs. CI runs it on both processor types. `MAKASE_GUESS=off` turns all of this off, for that check and for measuring.
 

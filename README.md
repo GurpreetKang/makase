@@ -123,7 +123,7 @@ Version 0.4.3. Early, and tested as far as one person can test it. Install, the 
 
 0.4.2 adds a first try at [Omarchy A](https://github.com/OrchardLinux/omarchy-a), the port of Omarchy to Apple tablets and phones, written by Tom Ballard. It has run against a stand-in for that port and never on a device. [The design notes](docs/design.md#omarchy-a) say what it needs from the port.
 
-- Makase gets all 840 requests built on app names the model never saw in training right. Across the five hand-written tests it misses 8 of 752. [The model card](https://huggingface.co/thecsguy/makase-v2-GGUF) has every score and the known misses.
+- Makase gets all 840 requests built on app names the model never saw in training right. Across the five hand-written tests it misses 3 to 5 of 752, depending on the processor. [The model card](https://huggingface.co/thecsguy/makase-v2-GGUF) has every score and the known misses.
 - On a 2021 laptop with an i7-1185G7 a request takes 30 to 90 ms in the text box, which keeps the model loaded while it is open. As a process of its own it takes about 76 ms, where 0.3.2 took about 164 ms. The name of a theme or font alone takes under a millisecond.
 - The model's most common miss is binding a key to something it has never heard of. A site it does not know comes back as an app. A program it does not know is taken for a window app unless you say terminal, and Makase reads the program's desktop entry on your machine to settle that. With no entry the guess stands, and the plan shows it before anything changes.
 

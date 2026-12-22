@@ -13,8 +13,12 @@ Omarchy 4.6:
 
 What you type:
 
-- A request in capitals is understood. Of 752 test requests typed that way 0.4.2 missed 151, and this misses 9.
+- A request in capitals is understood. Of 752 test requests typed that way 0.4.2 missed 151, and this misses 3.
 - Two swapped letters in a longer word are put right before the model reads it.
+- A key for a script, such as `~/bin/backup.sh`, is refused, because Makase cannot bind one. It used to bind some app instead.
+- A list of four or more changes is refused with the limit of three. The fourth used to be dropped without a word.
+- A key for an app the model has never heard of no longer opens a website you did not name.
+- About 75 more programs that run in a terminal open in one.
 - The time of a reminder is worked out from your words, not by the model. "In an hour and 15 minutes" is 75 minutes, where it was 90, and "1,5 hours" is 90 minutes. The plan says "Remind me in 1 hour 15 minutes". A time of more than 24 hours is refused, where "30 hours" was 30 minutes.
 - "Volume 250" is refused with the range, where it was 25%, and so is "volume 1000", where it was 100%. The same goes for brightness, text size, and scaling steps and Wi-Fi bands that do not exist.
 
@@ -37,7 +41,8 @@ The model file:
 
 Speed:
 
-- A busy machine no longer stalls a request. Held to four CPUs with another program on one of them, 0.4.2 did not finish four requests in 40 seconds. This took 33 ms for each, and 0.3 seconds with 16 programs on the four. Makase now looks at how many CPUs are free and uses no more threads than that. A step that still takes too long is stopped and done again on one thread. On an idle machine it is as fast as before.
+- A busy machine no longer stalls a request. Held to four CPUs with another program on one of them, 0.4.2 did not finish four requests in 40 seconds. This took 33 ms for each, and 0.3 seconds with 16 programs on the four. Makase now looks at how many CPUs are free and uses no more threads than that. A step that still takes too long is stopped and done again on one thread.
+- Makase guesses the reply from your words and lets the model check several words of the guess at once. The replies are the same with and without it in 2,143 test requests on two processors. On an Apple CPU with four threads a request went from 30 to 23 ms. The Linux build for ARM gains about 5%. On x86-64 it has not been measured yet.
 
 No request in the test files that 0.4.2 got right is wrong now. The model is the one from 0.4.0, so an update downloads nothing. Nobody has typed into this version on a real desktop yet, on 4.5 or 4.6. New in the tests is one that types into the real text box with real key events.
 
