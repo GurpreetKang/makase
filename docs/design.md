@@ -117,11 +117,15 @@ The action goes through the same planner and policy as a reply from the model. `
 
 ### What the binary reads itself
 
-The model was trained on requests in lower case with few typing slips, and it copies numbers better than it adds them up. `src/request.rs` does three things around it.
+The model was trained on requests in lower case with few typing slips, and it copies numbers better than it adds them up. `src/request.rs` does three things around it, and checks the reply for a few things the model gets wrong with confidence.
 
 - A request in capitals, or With Every Word Capitalized, is read in lower case. A path or a web address keeps its case.
-- Two swapped letters are put back when that makes exactly one common word, so "the rihgt" is the right. It looks only at words of five letters and more. It leaves alone any word the training requests use, paths, addresses, key chords, and the names of installed themes and fonts. A missing or an extra letter is left to the model, because there one real name often becomes another. `train/words.py` writes the word list.
+- Two swapped letters are put back when that makes exactly one common word, so "the rihgt" is the right. It looks only at words of five letters and more. It leaves alone any word the training requests use, however rare, paths, addresses, key chords, and the names of installed themes and fonts. A missing or an extra letter is left to the model, because there one real name often becomes another. `train/words.py` writes the word list.
 - The time of a reminder comes from the request's own words: "an hour and 15 minutes", "1 hour thirty", "1,5 hours", "2h30m", "half an hour", "a couple of hours". A bare "in 5" is 5 minutes. It has to be whole minutes, from 1 to 1,440. When two times are there and the model's number is neither, Makase asks.
+- A key for a script or a path, such as `~/bin/backup.sh`, is refused, because Makase cannot bind one. The model used to pick an app instead.
+- A request that lists four or more short changes is refused with the limit, which is three. The model used to do the first three and say nothing.
+- A web app the request does not name is not opened. If the model answers "super+k for zathura" with a known site, the key gets the program the request names.
+- A program that runs in a terminal gets one. `src/terminal.txt` lists about 75 of them, with the command where it is not the name, such as `spf` for superfile. A desktop entry on the machine still has the last word.
 
 What a reply copies out of the request, such as a reminder's message or the name of a picture, is copied from what was typed and not from the version the model read.
 
@@ -433,6 +437,7 @@ The `llama` feature needs cmake and a C++ compiler. It expects llama.cpp at `ven
 | `MAKASE_MODEL` | Path to the GGUF file |
 | `MAKASE_THREADS` | CPU threads. Without it each request takes the number of physical cores, at most 8, and fewer when other programs are using the CPUs. See below |
 | `MAKASE_TIMING` | Print token counts, timings and the peak memory of the process to stderr |
+| `MAKASE_GUESS=off` | Read each request whole and write the reply one token at a time. See [Guessing ahead](#guessing-ahead) |
 | `MAKASE_KV` | `f16` or `q8`: how the context stores past tokens. For measuring the two side by side |
 | `MAKASE_FAST=off` | Send every request to the model, including the ones that only name a theme or font |
 | `MAKASE_CPU=native` | At build time, compile for this CPU instead of plain AVX2 on x86-64 or plain ARMv8-A on aarch64 |
@@ -467,6 +472,16 @@ The two builds add the same numbers up in another order, so a few replies in a t
 
 `makase propose '<action json>'` plans from an action and skips the model. Use it to test everything after the model.
 
+### Guessing ahead
+
+The model writes a reply one token at a time and runs once for each, and that was more than half of the time a request took. Reading several tokens in one run costs far less than that many runs. So `src/draft.rs` guesses the reply from the request's own words: the commands, settings and menu entries that share the most words with it, and the bindings its keys and names make. The shim lets the model read the first two tokens of the best guess together with the request. Each one that is what the model would have written is kept, and the rest is dropped. After a guess that was right the next one is twice as long.
+
+A guess never decides anything. The model still picks every token under the grammar. There is one catch: llama.cpp rounds a little differently when it reads several tokens at once, so two choices that are as good as tied could change places. When the first two allowed choices are that close, the shim drops the reply and writes it again one token at a time.
+
+A session also keeps what it has read of the last request. While you type, the next one starts with the same words, and only the new ones are read.
+
+`tools/guess-check.py <binary>` runs every test set and a few hundred half-typed requests both ways and fails if one reply differs. CI runs it on both processor types. `MAKASE_GUESS=off` turns all of this off, for that check and for measuring.
+
 ## Layout
 
 ```
@@ -477,8 +492,10 @@ src/lists.rs     the command, theme and font lists, kept between requests
 src/grammar.rs   the grammar the model decodes under
 src/settings.rs  the settings table: value shapes, ranges and where each one is stored
 src/routes.rs    the Omarchy menu entries Makase may open
-src/request.rs   capitals, swapped letters, the time of a reminder and numbers that do not exist
+src/request.rs   capitals, swapped letters, the time of a reminder, and replies that do not fit the request
 src/words.txt    the words the typing repair knows
+src/terminal.txt programs that need a terminal
+src/draft.rs     guesses at the reply, so the model has to run less often
 src/hints.rs     the words, web addresses and file names a reply may copy from the request
 src/prompt.rs    the prompt, in the exact form the model was trained on
 src/wire.rs      the model's reply formats, JSON and compact

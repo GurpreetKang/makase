@@ -39,6 +39,10 @@ pub struct Timing {
     pub decode_ms: f64,
     /// How many threads the last step ran on.
     pub threads: i32,
+    /// How often the model ran for the reply.
+    pub steps: i32,
+    /// How much of the request was still there from the one before it.
+    pub kept_tokens: i32,
 }
 
 /// Where `makase setup` puts the model: the user's data directory.
@@ -193,6 +197,7 @@ mod ffi {
             request: *const c_char,
             suffix: *const c_char,
             grammar: *const c_char,
+            drafts: *const c_char,
             state_path: *const c_char,
             max_tokens: i32,
             out: *mut c_char,
@@ -261,21 +266,29 @@ impl Model {
 
     /// The model's raw reply to one request, and how long it took.
     pub fn reply(&self, lists: &Lists, grammar: &str, request: &str) -> Result<(String, Timing), String> {
-        self.generate(lists, grammar, request, if self.wire == 2 { REPLY_TOKENS_V2 } else { REPLY_TOKENS })
+        // `MAKASE_GUESS=off` reads the request whole and writes one token at a
+        // time, which `tools/guess-check.py` compares every reply with.
+        let drafts = match std::env::var("MAKASE_GUESS").as_deref() {
+            Ok("off") => None,
+            _ if self.wire == 2 => Some(crate::draft::likely(request, lists)),
+            _ => Some(String::new()),
+        };
+        self.generate(lists, grammar, request, drafts.as_deref(), if self.wire == 2 { REPLY_TOKENS_V2 } else { REPLY_TOKENS })
     }
 
     /// Reads the fixed part of the prompt and saves its state, so the first
     /// real request does not pay for it. Running the model once also pulls
     /// the whole model file into memory.
     pub fn prime(&self, lists: &Lists) -> Result<Timing, String> {
-        self.generate(lists, "", "", 0).map(|(_, timing)| timing)
+        self.generate(lists, "", "", None, 0).map(|(_, timing)| timing)
     }
 
-    fn generate(&self, lists: &Lists, grammar: &str, request: &str, reply_tokens: i32) -> Result<(String, Timing), String> {
+    fn generate(&self, lists: &Lists, grammar: &str, request: &str, drafts: Option<&str>, reply_tokens: i32) -> Result<(String, Timing), String> {
         let prefix = cstring(&crate::prompt::prefix(self.prompt, lists, self.style))?;
         let request = cstring(request)?;
         let suffix = cstring(self.style.suffix())?;
         let grammar = cstring(grammar)?;
+        let drafts = drafts.map(cstring).transpose()?;
         let state = cstring(&self.state.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())?;
         let mut out = vec![0u8; 4096];
         let mut err = [0u8; 256];
@@ -290,6 +303,7 @@ impl Model {
                 request.as_ptr(),
                 suffix.as_ptr(),
                 grammar.as_ptr(),
+                drafts.as_ref().map_or(std::ptr::null(), |text| text.as_ptr()),
                 state.as_ptr(),
                 reply_tokens,
                 out.as_mut_ptr().cast(),

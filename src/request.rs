@@ -373,6 +373,12 @@ fn known_words() -> &'static HashMap<&'static str, bool> {
     })
 }
 
+/// Whether the training requests use this word.
+#[cfg(any(feature = "llama", test))]
+pub fn is_known(word: &str) -> bool {
+    known_words().contains_key(word)
+}
+
 /// `word` with two swapped neighbours put back, when that makes exactly one
 /// common word: `brigthness` is `brightness`. A word the model knows is left
 /// alone, and so is anything that may be a path, an address or a key chord.

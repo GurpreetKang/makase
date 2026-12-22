@@ -161,7 +161,7 @@ const MAX_MEDIA: usize = 120;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Hints {
     /// Lowercase words of the request, in order.
-    words: Vec<String>,
+    pub words: Vec<String>,
     /// Names an app or terminal program may take.
     pub ids: Vec<String>,
     /// URLs typed out in the request, with `https://` in front.

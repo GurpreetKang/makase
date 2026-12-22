@@ -8,6 +8,9 @@ mod apply;
 mod bind;
 mod cache;
 mod catalog;
+// Only the model is given guesses.
+#[cfg(any(feature = "llama", test))]
+mod draft;
 mod fast;
 mod files;
 mod grammar;
@@ -193,7 +196,7 @@ fn report_timing(timing: &model::Timing, kept: bool, at: [Instant; 4]) {
         ms(at[2], at[3])
     );
     if timing.threads > 0 {
-        eprintln!("threads {}", timing.threads);
+        eprintln!("threads {}, {} runs, {} tokens of the request kept", timing.threads, timing.steps, timing.kept_tokens);
     }
     if let Some(peak) = std::fs::read_to_string("/proc/self/status").ok().and_then(|status| peak_memory_mb(&status)) {
         eprintln!("peak memory {peak:.1} MB");
@@ -547,6 +550,8 @@ fn eval(file: &str) -> Result<(), String> {
                 "prompt_ms": timing.prompt_ms,
                 "decode_ms": timing.decode_ms,
                 "threads": timing.threads,
+                "steps": timing.steps,
+                "kept_tokens": timing.kept_tokens,
             })
         );
     }

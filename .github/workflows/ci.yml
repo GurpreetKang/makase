@@ -101,6 +101,8 @@ jobs:
           case "$HEAD_REF" in release-*) sets="" ;; *) sets="--quick" ;; esac
           # shellcheck disable=SC2086
           python3 tools/model-check.py "dist/makase-${{ matrix.arch }}-linux" $sets
+          # shellcheck disable=SC2086
+          python3 tools/guess-check.py "dist/makase-${{ matrix.arch }}-linux" $sets
       - name: The start script picks this processor's binary
         run: python3 tools/check-plugin.py
       - name: Omarchy A, which cannot list its commands

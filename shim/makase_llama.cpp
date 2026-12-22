@@ -42,6 +42,9 @@ struct mk_model {
     // keep no state per token.
     std::vector<uint8_t> pinned_state;
     bool trims;
+    // What the context holds after the fixed part: the request before this
+    // one, up to where the reply began.
+    std::vector<llama_token> held;
     std::vector<llama_token_data> scratch;
 };
 
@@ -55,6 +58,10 @@ struct mk_timing {
     double prompt_ms;
     double decode_ms;
     int32_t threads;
+    // How often the model ran for the reply, and how many tokens of the
+    // request were still there from the one before.
+    int32_t steps;
+    int32_t kept_tokens;
 };
 
 }  // extern "C"
@@ -118,8 +125,9 @@ static int32_t run_step(mk_model *m, int32_t count) {
     return status;
 }
 
-// Evaluates `n` tokens that start at position `pos_0`, a batch at a time.
-static int32_t process(mk_model *m, const llama_token *tokens, int32_t n, llama_pos pos_0) {
+// Evaluates `n` tokens that start at position `pos_0`, a batch at a time. The
+// last `n_out` tokens of the last batch get logits.
+static int32_t process(mk_model *m, const llama_token *tokens, int32_t n, llama_pos pos_0, int32_t n_out = 1) {
     const int32_t step = (int32_t) llama_n_batch(m->ctx);
     for (int32_t done = 0; done < n; done += step) {
         const int32_t count = std::min(step, n - done);
@@ -132,7 +140,9 @@ static int32_t process(mk_model *m, const llama_token *tokens, int32_t n, llama_
             const llama_pos pos = pos_0 + done + i;
             llama_batch_ext_set_pos(m->batch, idx, &pos);
         }
-        llama_batch_ext_set_output_logits(m->batch, count - 1, true);
+        for (int32_t i = std::max(0, count - n_out); i < count; ++i) {
+            llama_batch_ext_set_output_logits(m->batch, i, true);
+        }
         const int32_t status = run_step(m, count);
         if (status != 0) {
             return status;
@@ -152,7 +162,7 @@ static void drop_context(mk_model *m) {
     }
     m->pinned_head.clear();
     m->pinned_state.clear();
-    m->trims = true;
+    m->held.clear();
 }
 
 // Largest context a request can ask for. A longer prompt is refused.
@@ -222,50 +232,164 @@ static bool likelier(const llama_token_data &a, const llama_token_data &b) {
     return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
 }
 
+// llama.cpp rounds a little differently when it reads several tokens in one
+// run. Over 5,700 tokens that moved the distance between the first two
+// choices by 0.03 in the middle and 0.7 at most. Two choices closer than this
+// count as a tie, which only reading one token at a time may settle.
+static const float TIE = 1.0f;
+
 // The likeliest entry the grammar left standing, or -1 if it struck them all.
-static llama_token allowed(llama_sampler *grammar, llama_token_data *data, size_t n) {
+// `lead` is how far it is ahead of the next one.
+static llama_token allowed(llama_sampler *grammar, llama_token_data *data, size_t n, float *lead) {
     llama_token_data_array some = {data, n, -1, false};
     llama_sampler_apply(grammar, &some);
     const llama_token_data *top = nullptr;
+    const llama_token_data *next = nullptr;
     for (size_t i = 0; i < some.size; ++i) {
-        if (!std::isinf(some.data[i].logit) && (top == nullptr || likelier(some.data[i], *top))) {
-            top = &some.data[i];
+        const llama_token_data *one = &some.data[i];
+        if (std::isinf(one->logit)) {
+            continue;
+        }
+        if (top == nullptr || likelier(*one, *top)) {
+            next = top;
+            top = one;
+        } else if (next == nullptr || likelier(*one, *next)) {
+            next = one;
         }
     }
+    *lead = top == nullptr || next == nullptr ? INFINITY : top->logit - next->logit;
     return top == nullptr ? -1 : top->id;
 }
 
-static llama_token pick(llama_sampler *grammar, const float *logits, int32_t n_vocab, std::vector<llama_token_data> &all) {
+// The next token of the reply. `tie`, if given, tells whether another choice
+// the grammar allows was as good as this one.
+static llama_token pick(llama_sampler *grammar, const float *logits, int32_t n_vocab, std::vector<llama_token_data> &all, bool *tie) {
     llama_token best = 0;
     for (llama_token id = 1; id < n_vocab; ++id) {
         if (logits[id] > logits[best]) {
             best = id;
         }
     }
+    if (tie != nullptr) {
+        all.clear();
+        for (llama_token id = 0; id < n_vocab; ++id) {
+            if (logits[best] - logits[id] < TIE && id != best) {
+                all.push_back({id, logits[id], 0.0f});
+            }
+        }
+        *tie = !all.empty();
+    }
     if (grammar == nullptr) {
         return best;
     }
+    float lead = INFINITY;
     llama_token_data one = {best, logits[best], 0.0f};
-    llama_token choice = allowed(grammar, &one, 1);
-    if (choice < 0) {
+    llama_token choice = allowed(grammar, &one, 1, &lead);
+    if (choice >= 0) {
+        if (tie != nullptr && *tie) {
+            *tie = allowed(grammar, all.data(), all.size(), &lead) >= 0;
+        }
+    } else {
         all.resize(n_vocab);
         for (llama_token id = 0; id < n_vocab; ++id) {
             all[id] = {id, logits[id], 0.0f};
         }
         const size_t few = (size_t) std::min(SHORTLIST, n_vocab);
         std::partial_sort(all.begin(), all.begin() + few, all.end(), likelier);
-        choice = allowed(grammar, all.data(), few);
+        choice = allowed(grammar, all.data(), few, &lead);
         if (choice < 0 && few < all.size()) {
-            choice = allowed(grammar, all.data() + few, all.size() - few);
+            choice = allowed(grammar, all.data() + few, all.size() - few, &lead);
         }
         if (choice < 0) {
             // Nothing fits, which a grammar with an end never says. End the reply.
             return -1;
         }
+        if (tie != nullptr) {
+            *tie = lead < TIE;
+        }
     }
     llama_sampler_accept(grammar, choice);
     return choice;
 }
+
+// Replies that would fit the request, one per line and the likeliest first. An
+// empty line parts the guesses for one change from those for the next.
+// Nothing in them is ever taken on trust. The model reads the rest of one
+// together with the tokens it has to read anyway, and says at each place what
+// it would have written there. As long as that is the same, one run of the
+// model gives several tokens of the reply.
+struct mk_drafts {
+    std::vector<std::vector<std::string>> groups;
+    // How many lines of the reply are written.
+    size_t n_done = 0;
+    // The line of the reply that is being written.
+    std::string line;
+    std::vector<llama_token> tokens;
+    bool lost = false;
+
+    explicit mk_drafts(const char *text) {
+        while (text != nullptr && *text != '\0') {
+            const char *end = strchr(text, '\n');
+            const size_t len = end == nullptr ? strlen(text) : (size_t) (end - text);
+            if (len == 0 || groups.empty()) {
+                groups.emplace_back();
+            }
+            if (len > 0) {
+                groups.back().emplace_back(text, len);
+            }
+            text += len + (end == nullptr ? 0 : 1);
+        }
+    }
+
+    void wrote(llama_token token, const std::string &piece) {
+        const size_t cut = piece.rfind('\n');
+        if (cut == std::string::npos) {
+            line += piece;
+            tokens.push_back(token);
+            return;
+        }
+        // One reply does not say the same twice.
+        const std::string done = line + piece.substr(0, piece.find('\n'));
+        for (auto &lines : groups) {
+            lines.erase(std::remove(lines.begin(), lines.end(), done), lines.end());
+        }
+        ++n_done;
+        // A token that ends a line and starts the next cannot be matched.
+        line = piece.substr(cut + 1);
+        tokens.clear();
+        lost = !line.empty();
+    }
+
+    // The rest of the likeliest line that starts with what is there already.
+    std::vector<llama_token> rest(const llama_vocab *vocab, int32_t most) const {
+        std::vector<llama_token> all;
+        if (lost || most <= 0) {
+            return all;
+        }
+        // The guesses for this change come first, then those for the others.
+        for (size_t i = 0; i < groups.size(); ++i) {
+            for (const std::string &one : groups[(n_done + i) % groups.size()]) {
+                if (one.size() <= line.size() || one.compare(0, line.size(), line) != 0) {
+                    continue;
+                }
+                all.clear();
+                if (tokenize(vocab, one.c_str(), false, all) && all.size() > tokens.size() && std::equal(tokens.begin(), tokens.end(), all.begin())) {
+                    all.erase(all.begin(), all.begin() + tokens.size());
+                    all.resize(std::min(all.size(), (size_t) most));
+                    return all;
+                }
+            }
+        }
+        all.clear();
+        return all;
+    }
+};
+
+// How much of a guess is read at once: a little at first, and twice as much
+// each time all of it was right. A token read for nothing costs about a
+// quarter of what a run of the model does.
+static const int32_t DRAFT_FIRST = 2;
+static const int32_t DRAFT_MAX = 16;
 
 extern "C" {
 
@@ -295,7 +419,7 @@ mk_model *mk_load(const char *path, int32_t n_ctx, int32_t kv_q8, char *err, siz
     m->kv_q8 = kv_q8 != 0;
     m->ctx = nullptr;
     m->batch = nullptr;
-    m->trims = true;
+    m->trims = !llama_model_is_recurrent(m->model) && !llama_model_is_hybrid(m->model);
     return m;
 }
 
@@ -380,10 +504,12 @@ int32_t mk_one_token(mk_model *m, const char *text) {
 // `prefix` is the part that is the same for every request on this machine.
 // Its evaluated state is kept in this process and in `state_path`, so later
 // calls skip it. With `max_tokens` 0 and no request, only the prefix is read.
+// `drafts` holds guesses at the reply, see `mk_drafts`. Without it the request
+// is read whole and the reply is written one token at a time.
 // Returns the reply length, or -1 with a message in `err`.
 int32_t mk_generate(mk_model *m, const char *prefix, const char *request, const char *suffix, const char *grammar,
-                    const char *state_path, int32_t max_tokens, char *out, size_t out_cap, mk_timing *timing,
-                    char *err, size_t err_cap) {
+                    const char *drafts, const char *state_path, int32_t max_tokens, char *out, size_t out_cap,
+                    mk_timing *timing, char *err, size_t err_cap) {
     std::vector<llama_token> head;
     std::vector<llama_token> tail;
     const bool only_prefix = max_tokens == 0 && request[0] == '\0';
@@ -408,17 +534,26 @@ int32_t mk_generate(mk_model *m, const char *prefix, const char *request, const 
 
     // The prefix may still be in this context from the request before.
     bool cached = false;
+    // While somebody types, each request starts the way the last one did. The
+    // last token is read again in any case, for what it says comes next.
+    int32_t n_kept = 0;
     if (m->pinned_head == head) {
+        while (drafts != nullptr && n_kept + 1 < n_tail && n_kept < (int32_t) m->held.size() && m->held[n_kept] == tail[n_kept]) {
+            ++n_kept;
+        }
         // Drop what came after it. Memory that keeps its state per token can.
-        if (m->trims && llama_memory_seq_rm(memory, 0, (llama_pos) n_head, -1)) {
+        if (m->trims && llama_memory_seq_rm(memory, 0, (llama_pos) (n_head + n_kept), -1)) {
             cached = true;
         } else {
+            n_kept = 0;
             m->trims = false;
             cached = !m->pinned_state.empty() &&
                      llama_state_set_data(m->ctx, m->pinned_state.data(), m->pinned_state.size()) == m->pinned_state.size();
         }
     }
+    m->held.clear();
     if (!cached) {
+        n_kept = 0;
         m->pinned_head.clear();
         m->pinned_state.clear();
         llama_memory_clear(memory, true);
@@ -473,6 +608,8 @@ int32_t mk_generate(mk_model *m, const char *prefix, const char *request, const 
             timing->prompt_ms = (llama_time_us() - t_start) / 1000.0;
             timing->decode_ms = 0.0;
             timing->threads = m->n_threads;
+            timing->steps = 0;
+            timing->kept_tokens = 0;
         }
         if (out_cap > 0) {
             out[0] = '\0';
@@ -480,52 +617,112 @@ int32_t mk_generate(mk_model *m, const char *prefix, const char *request, const 
         return 0;
     }
 
-    if (process(m, tail.data(), n_tail, n_head) != 0) {
-        m->pinned_head.clear();
-        fail(err, err_cap, "the model failed on the request");
-        return -1;
-    }
-    const int64_t t_prompt = llama_time_us();
-
-    llama_sampler *rules = nullptr;
-    if (grammar != nullptr && grammar[0] != '\0') {
-        rules = llama_sampler_init_grammar(m->vocab, grammar, "root");
-        if (rules == nullptr) {
-            fail(err, err_cap, "the grammar did not parse");
-            return -1;
-        }
-    }
     const int32_t n_vocab = llama_vocab_n_tokens(m->vocab);
-
+    const int32_t n_batch = (int32_t) llama_n_batch(m->ctx);
     std::string reply;
     int32_t n_out = 0;
+    int32_t n_steps = 0;
+    int64_t t_prompt = 0;
     bool ended = false;
-    llama_pos pos = n_head + n_tail;
-    while (n_out < max_tokens) {
-        const float *logits = llama_get_logits_ith(m->ctx, -1);
-        if (logits == nullptr) {
-            break;
+    llama_sampler *rules = nullptr;
+    // The reply is written with guesses first. If two choices were as good as
+    // each other at some place, it is written again from the start, reading
+    // the way it would without them, so it comes out the same either way.
+    for (bool plain = false;; plain = true) {
+        if (plain) {
+            if (!llama_memory_seq_rm(memory, 0, n_head, -1)) {
+                m->pinned_head.clear();
+                llama_sampler_free(rules);
+                fail(err, err_cap, "the model could not start over");
+                return -1;
+            }
+            n_kept = 0;
+            n_out = 0;
+            reply.clear();
+            llama_sampler_free(rules);
+            rules = nullptr;
         }
-        const llama_token token = pick(rules, logits, n_vocab, m->scratch);
-        if (token < 0) {
-            break;
+        // A guess has to be taken back when it is wrong, which needs a memory
+        // that can drop its last tokens.
+        mk_drafts guesses(m->trims && !plain ? drafts : nullptr);
+        int32_t most = DRAFT_FIRST;
+        const auto guess = [&](int32_t written, int32_t beside) {
+            return guesses.rest(m->vocab, std::min({most, max_tokens - written - 1, n_batch - beside}));
+        };
+        std::vector<llama_token> draft = guess(0, n_tail - n_kept);
+        std::vector<llama_token> step(tail.begin() + n_kept, tail.end());
+        step.insert(step.end(), draft.begin(), draft.end());
+        ++n_steps;
+        if (process(m, step.data(), (int32_t) step.size(), n_head + n_kept, (int32_t) draft.size() + 1) != 0) {
+            m->pinned_head.clear();
+            llama_sampler_free(rules);
+            fail(err, err_cap, "the model failed on the request");
+            return -1;
         }
-        // Under a grammar the end mark can only be picked once a whole reply
-        // is written.
-        if (llama_vocab_is_eog(m->vocab, token)) {
-            ended = true;
-            break;
+        if (t_prompt == 0) {
+            t_prompt = llama_time_us();
         }
-        char piece[256];
-        const int32_t n = llama_token_to_piece(m->vocab, token, piece, sizeof(piece), 0, false);
-        if (n > 0) {
-            reply.append(piece, n);
+        if (grammar != nullptr && grammar[0] != '\0') {
+            rules = llama_sampler_init_grammar(m->vocab, grammar, "root");
+            if (rules == nullptr) {
+                fail(err, err_cap, "the grammar did not parse");
+                return -1;
+            }
         }
-        ++n_out;
-        if (process(m, &token, 1, pos++) != 0) {
+
+        // Everything before this place is in the context and right.
+        llama_pos pos = n_head + n_tail;
+        // How much of the draft the model has agreed with.
+        size_t agreed = 0;
+        // Whether anything was read in another way than one token at a time.
+        bool differs = n_kept > 0 || !draft.empty();
+        bool tie = false;
+        while (n_out < max_tokens) {
+            const float *logits = llama_get_logits_ith(m->ctx, (int32_t) agreed - (int32_t) draft.size() - 1);
+            if (logits == nullptr) {
+                break;
+            }
+            const llama_token token = pick(rules, logits, n_vocab, m->scratch, differs ? &tie : nullptr);
+            if (token < 0 || tie) {
+                break;
+            }
+            // Under a grammar the end mark can only be picked once a whole
+            // reply is written.
+            if (llama_vocab_is_eog(m->vocab, token)) {
+                ended = true;
+                break;
+            }
+            char piece[256];
+            const int32_t n = llama_token_to_piece(m->vocab, token, piece, sizeof(piece), 0, false);
+            if (n > 0) {
+                reply.append(piece, n);
+            }
+            guesses.wrote(token, std::string(piece, (size_t) std::max(n, 0)));
+            ++n_out;
+            if (agreed < draft.size() && draft[agreed] == token) {
+                ++agreed;
+                ++pos;
+                continue;
+            }
+            if (agreed < draft.size() && !llama_memory_seq_rm(memory, 0, pos, -1)) {
+                break;
+            }
+            most = agreed > 0 && agreed == draft.size() ? std::min(2 * most, DRAFT_MAX) : DRAFT_FIRST;
+            draft = guess(n_out, 1);
+            differs = differs || !draft.empty();
+            agreed = 0;
+            step.assign(1, token);
+            step.insert(step.end(), draft.begin(), draft.end());
+            ++n_steps;
+            if (process(m, step.data(), (int32_t) step.size(), pos++, (int32_t) step.size()) != 0) {
+                break;
+            }
+        }
+        if (!tie) {
             break;
         }
     }
+    m->held = tail;
     const int64_t t_end = llama_time_us();
     if (rules != nullptr) {
         llama_sampler_free(rules);
@@ -539,6 +736,8 @@ int32_t mk_generate(mk_model *m, const char *prefix, const char *request, const 
         timing->prompt_ms = (t_prompt - t_start) / 1000.0;
         timing->decode_ms = (t_end - t_prompt) / 1000.0;
         timing->threads = m->n_threads;
+        timing->steps = n_steps;
+        timing->kept_tokens = n_kept;
     }
     if (reply.size() + 1 > out_cap) {
         fail(err, err_cap, "the reply is too long");
