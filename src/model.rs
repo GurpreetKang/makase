@@ -37,6 +37,8 @@ pub struct Timing {
     pub ended: i32,
     pub prompt_ms: f64,
     pub decode_ms: f64,
+    /// How many threads the last step ran on.
+    pub threads: i32,
 }
 
 /// Where `makase setup` puts the model: the user's data directory.
@@ -167,28 +169,6 @@ pub fn page_in(paths: &Paths) {
     }
 }
 
-/// Physical cores, capped. Hyperthreads slow llama.cpp down.
-#[cfg_attr(not(feature = "llama"), allow(dead_code))]
-fn threads() -> i32 {
-    if let Some(n) = std::env::var("MAKASE_THREADS").ok().and_then(|v| v.parse::<i32>().ok()) {
-        return n.clamp(1, 64);
-    }
-    let mut cores = std::collections::BTreeSet::new();
-    if let Ok(dir) = std::fs::read_dir("/sys/devices/system/cpu") {
-        for entry in dir.flatten() {
-            if let Ok(siblings) = std::fs::read_to_string(entry.path().join("topology/thread_siblings_list")) {
-                cores.insert(siblings.trim().to_string());
-            }
-        }
-    }
-    let n = if cores.is_empty() {
-        std::thread::available_parallelism().map(|n| n.get() / 2).unwrap_or(2)
-    } else {
-        cores.len()
-    };
-    n.clamp(1, 8) as i32
-}
-
 #[cfg(feature = "llama")]
 mod ffi {
     use super::Timing;
@@ -200,8 +180,9 @@ mod ffi {
     }
 
     extern "C" {
-        pub fn mk_load(path: *const c_char, n_ctx: i32, n_threads: i32, kv_q8: i32, err: *mut c_char, err_cap: usize) -> *mut Raw;
+        pub fn mk_load(path: *const c_char, n_ctx: i32, kv_q8: i32, err: *mut c_char, err_cap: usize) -> *mut Raw;
         pub fn mk_free(model: *mut Raw);
+        pub fn mk_set_threads(model: *mut Raw, n_threads: i32, may_drop: i32);
         pub fn mk_one_token(model: *mut Raw, text: *const c_char) -> i32;
         pub fn mk_meta_u32(model: *mut Raw, key: *const c_char, fallback: i32) -> i32;
         pub fn mk_accepts(model: *mut Raw, grammar: *const c_char, text: *const c_char) -> i32;
@@ -244,7 +225,7 @@ impl Model {
         let c_path = cstring(&path.to_string_lossy())?;
         let mut err = [0u8; 256];
         let q8 = i32::from(memory == Memory::Q8);
-        let raw = unsafe { ffi::mk_load(c_path.as_ptr(), CONTEXT_TOKENS, threads(), q8, err.as_mut_ptr().cast(), err.len()) };
+        let raw = unsafe { ffi::mk_load(c_path.as_ptr(), CONTEXT_TOKENS, q8, err.as_mut_ptr().cast(), err.len()) };
         if raw.is_null() {
             return Err(format!("{}: {}", message(&err), path.display()));
         }
@@ -299,6 +280,9 @@ impl Model {
         let mut out = vec![0u8; 4096];
         let mut err = [0u8; 256];
         let mut timing = Timing::default();
+        // Looked at for each request. A session outlasts a compile.
+        let (threads, may_drop) = crate::threads::now();
+        unsafe { ffi::mk_set_threads(self.raw, threads, i32::from(may_drop)) };
         let n = unsafe {
             ffi::mk_generate(
                 self.raw,
@@ -443,10 +427,5 @@ mod tests {
         std::fs::rename(&paths.state_dir, &elsewhere).unwrap();
         symlink(&elsewhere, &paths.state_dir).unwrap();
         assert!(!state_folder(&paths));
-    }
-
-    #[test]
-    fn thread_count_is_sane() {
-        assert!((1..=64).contains(&threads()));
     }
 }

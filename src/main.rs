@@ -29,6 +29,8 @@ mod setup;
 mod slash;
 mod system;
 mod talk;
+#[cfg_attr(not(feature = "llama"), allow(dead_code))]
+mod threads;
 mod wire;
 
 use action::Action;
@@ -190,6 +192,9 @@ fn report_timing(timing: &model::Timing, kept: bool, at: [Instant; 4]) {
         ms(at[1], at[2]),
         ms(at[2], at[3])
     );
+    if timing.threads > 0 {
+        eprintln!("threads {}", timing.threads);
+    }
     if let Some(peak) = std::fs::read_to_string("/proc/self/status").ok().and_then(|status| peak_memory_mb(&status)) {
         eprintln!("peak memory {peak:.1} MB");
     }
@@ -541,6 +546,7 @@ fn eval(file: &str) -> Result<(), String> {
                 "output_tokens": timing.output_tokens,
                 "prompt_ms": timing.prompt_ms,
                 "decode_ms": timing.decode_ms,
+                "threads": timing.threads,
             })
         );
     }

@@ -25,6 +25,8 @@ struct mk_model {
     const llama_vocab *vocab;
     int32_t n_ctx_min;
     int32_t n_threads;
+    // Whether a step that takes far too long lowers the number of threads.
+    bool may_drop;
     bool kv_q8;
     // Made by the first request, when the size of the prompt is known, and
     // made again if a later one needs more room.
@@ -50,6 +52,7 @@ struct mk_timing {
     int32_t ended;
     double prompt_ms;
     double decode_ms;
+    int32_t threads;
 };
 
 }  // extern "C"
@@ -99,7 +102,16 @@ static int32_t process(mk_model *m, const llama_token *tokens, int32_t n, llama_
             llama_batch_ext_set_pos(m->batch, idx, &pos);
         }
         llama_batch_ext_set_output_logits(m->batch, count - 1, true);
+        const int64_t t_step = llama_time_us();
         const int32_t status = llama_process(m->ctx, LLAMA_PROCESS_TYPE_DECODE, m->batch);
+        // Threads that wait for each other on a machine with no CPU to spare
+        // take seconds for a step that takes a few milliseconds. One thread
+        // waits for nobody. A slow laptop reads a token in 2 ms and writes
+        // one in 10, so this is far outside what a slow machine explains.
+        if (m->may_drop && m->n_threads > 1 && llama_time_us() - t_step > 80000 + 8000 * (int64_t) count) {
+            m->n_threads = 1;
+            llama_set_n_threads(m->ctx, 1, 1);
+        }
         if (status != 0) {
             return status;
         }
@@ -232,7 +244,7 @@ extern "C" {
 
 // `n_ctx` is the smallest context to make. `kv_q8` keeps the memory for past
 // tokens in one byte a number.
-mk_model *mk_load(const char *path, int32_t n_ctx, int32_t n_threads, int32_t kv_q8, char *err, size_t err_cap) {
+mk_model *mk_load(const char *path, int32_t n_ctx, int32_t kv_q8, char *err, size_t err_cap) {
     if (getenv("MAKASE_DEBUG") == nullptr) {
         llama_log_set(quiet, nullptr);
     }
@@ -250,12 +262,23 @@ mk_model *mk_load(const char *path, int32_t n_ctx, int32_t n_threads, int32_t kv
     m->model = model;
     m->vocab = llama_model_get_vocab(model);
     m->n_ctx_min = n_ctx;
-    m->n_threads = n_threads;
+    m->n_threads = 1;
+    m->may_drop = false;
     m->kv_q8 = kv_q8 != 0;
     m->ctx = nullptr;
     m->batch = nullptr;
     m->trims = true;
     return m;
+}
+
+// How many threads the next request runs on. With `may_drop` a step that
+// takes far too long ends that, and the rest of the request runs on one.
+void mk_set_threads(mk_model *m, int32_t n_threads, int32_t may_drop) {
+    m->n_threads = std::max(1, n_threads);
+    m->may_drop = may_drop != 0;
+    if (m->ctx != nullptr) {
+        llama_set_n_threads(m->ctx, m->n_threads, m->n_threads);
+    }
 }
 
 void mk_free(mk_model *m) {
@@ -421,6 +444,7 @@ int32_t mk_generate(mk_model *m, const char *prefix, const char *request, const 
             timing->ended = 0;
             timing->prompt_ms = (llama_time_us() - t_start) / 1000.0;
             timing->decode_ms = 0.0;
+            timing->threads = m->n_threads;
         }
         if (out_cap > 0) {
             out[0] = '\0';
@@ -486,6 +510,7 @@ int32_t mk_generate(mk_model *m, const char *prefix, const char *request, const 
         timing->ended = ended ? 1 : 0;
         timing->prompt_ms = (t_prompt - t_start) / 1000.0;
         timing->decode_ms = (t_end - t_prompt) / 1000.0;
+        timing->threads = m->n_threads;
     }
     if (reply.size() + 1 > out_cap) {
         fail(err, err_cap, "the reply is too long");
