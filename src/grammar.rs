@@ -59,6 +59,11 @@ fn one_of<S: AsRef<str>>(words: &[S]) -> String {
 /// A double quote, as the grammar spells it.
 const QUOTE: &str = r#""\"""#;
 
+/// A whole number, also one out of range. With only the numbers in range on
+/// offer, "text size 100" came back as 10. This way the model copies the 100
+/// and the planner refuses it with the range.
+const NUMBER: &str = "n3 ::= [1-9] [0-9]{0,2} | \"0\"\n";
+
 /// Unquoted alternatives, for text that sits inside a longer JSON string.
 fn named<S: AsRef<str>>(words: &[S]) -> String {
     format!("( {} )", words.iter().map(|w| lit(w.as_ref())).collect::<Vec<_>>().join(" | "))
@@ -70,14 +75,10 @@ fn arg(spec: &Arg, lists: &Lists, hints: &Hints) -> Option<String> {
     Some(match spec {
         Arg::OneOf(choices) => one_of(choices),
         Arg::Int { .. } => "int".into(),
-        Arg::IntOr { min, max, word } => {
-            let mut words: Vec<String> = (*min..=*max).map(|n| n.to_string()).collect();
-            words.push(word.to_string());
-            one_of(&words)
-        }
+        Arg::IntOr { word, .. } => format!("( {QUOTE} n3 {QUOTE} | {} )", json_word(word)),
         Arg::PercentOr(words) => {
             let fixed: Vec<String> = words.iter().map(|w| json_word(w)).collect();
-            format!("( \"\\\"\" ( [1-9] [0-9]? | \"100\" ) \"%\\\"\" | {} )", fixed.join(" | "))
+            format!("( {QUOTE} n3 \"%\" {QUOTE} | {} )", fixed.join(" | "))
         }
         // Copied from the request as well: any run of its words.
         Arg::Free { .. } => return copied(hints).map(|_| format!("{QUOTE} msg {QUOTE}")),
@@ -291,7 +292,8 @@ impl StaticGrammar {
         let layouts: Vec<&str> = LAYOUTS.iter().map(|(name, _, _)| *name).collect();
         g.push_str(&format!("vlayout ::= [+-]? {}\n", named(&layouts)));
         g.push_str("vtime ::= [1-9] [0-9]{0,3} [smh]\n");
-        g.push_str("vpct ::= ( \"up \" | \"down \" )? ( [1-9] [0-9]? | \"100\" | \"0\" ) \"%\"\n");
+        g.push_str("vpct ::= ( \"up \" | \"down \" )? n3 \"%\"\n");
+        g.push_str(NUMBER);
         g.push_str(&format!("ask ::= {} {} {end}\n", lit("{\"ask\":\""), named(QUESTIONS)));
         g.push_str(&format!("handoff ::= {} {} {end}\n", lit("{\"handoff\":\""), named(REASONS)));
 
@@ -395,12 +397,8 @@ mod compact {
         Some(match spec {
             Arg::OneOf(choices) => named(choices),
             Arg::Int { .. } => "int".into(),
-            Arg::IntOr { min, max, word } => {
-                let mut words: Vec<String> = (*min..=*max).map(|n| n.to_string()).collect();
-                words.push(word.to_string());
-                named(&words)
-            }
-            Arg::PercentOr(words) => format!("( ( [1-9] [0-9]? | \"100\" ) \"%\" | {} )", words.iter().map(|w| lit(w)).collect::<Vec<_>>().join(" | ")),
+            Arg::IntOr { word, .. } => format!("( n3 | {} )", lit(word)),
+            Arg::PercentOr(words) => format!("( n3 \"%\" | {} )", words.iter().map(|w| lit(w)).collect::<Vec<_>>().join(" | ")),
             Arg::Free { .. } => return copied_plain(hints).map(|_| "msg".to_string()),
             Arg::Listed(list) => return offered(lists.get(*list)),
             Arg::Id if hints.ids.is_empty() => return None,
@@ -494,7 +492,8 @@ mod compact {
         let layouts: Vec<&str> = LAYOUTS.iter().map(|(name, _, _)| *name).collect();
         g.push_str(&format!("vlayout ::= [+-]? {}\n", named(&layouts)));
         g.push_str("vtime ::= [1-9] [0-9]{0,3} [smh]\n");
-        g.push_str("vpct ::= ( \"up \" | \"down \" )? ( [1-9] [0-9]? | \"100\" | \"0\" ) \"%\"\n");
+        g.push_str("vpct ::= ( \"up \" | \"down \" )? n3 \"%\"\n");
+        g.push_str(NUMBER);
         g.push_str(&format!("ask ::= \"Q\" {}\n", numbers(QUESTIONS.len())));
         g.push_str(&format!("handoff ::= \"H\" {}\n", numbers(REASONS.len())));
 
@@ -655,10 +654,16 @@ mod tests {
     }
 
     #[test]
-    fn number_ranges_are_spelled_out() {
+    fn a_number_out_of_range_can_be_written_and_so_be_refused() {
+        for version in 1..=2 {
+            let g = StaticGrammar::of(version, &lists(), &|_| true).for_request(&Hints::default());
+            assert!(g.contains(NUMBER), "version {version}");
+            assert_eq!(g.matches("n3 ::=").count(), 1);
+            assert!(g.contains("vpct ::= ( \"up \" | \"down \" )? n3 \"%\"\n"));
+        }
         let g = build(&lists(), &|_| true, &Hints::default());
-        assert!(g.contains(r#""\"9\"" | "\"10\"""#));
-        assert!(g.contains(r#""\"20\"" | "\"reset\"" )"#));
+        assert!(g.contains(r#"( "\"" n3 "\"" | "\"reset\"" )"#));
+        assert!(g.contains(r#"( "\"" n3 "%" "\"" | "\"+10%\"" | "\"10%-\"" )"#));
     }
 
     #[test]

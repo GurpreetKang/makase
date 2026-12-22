@@ -529,7 +529,9 @@ pub fn check(rule: &Rule, argv: &[String]) -> Result<(), String> {
             Arg::PercentOr(words) => {
                 if !words.contains(&value.as_str()) {
                     let number = value.strip_suffix('%').ok_or(format!("`{value}` must be a percentage"))?;
-                    check_int(number, 1, 100)?;
+                    if check_int(number, 1, 100).is_err() {
+                        return Err(format!("`{value}` is out of range. Give a number from 1% to 100%"));
+                    }
                 }
             }
             Arg::Free { max_len } => clean_word(value, *max_len)?,
@@ -573,8 +575,7 @@ pub fn summary(rule: &Rule, argv: &[String]) -> String {
         .collect();
     // A reminder reads as a sentence: the minutes, then the message if there is one.
     if rule.prefix == ["reminder"] && !shown.is_empty() {
-        let unit = if shown[0] == "1" { "minute" } else { "minutes" };
-        let head = format!("Remind me in {} {unit}", shown[0]);
+        let head = format!("Remind me in {}", shown[0].parse().map_or(shown[0].clone(), crate::request::spoken_minutes));
         return if shown.len() > 1 { format!("{head}: {}", shown[1..].join(" ")) } else { head };
     }
     let args = shown.join(" ");

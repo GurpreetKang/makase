@@ -1,0 +1,951 @@
+//! What a request says, read without the model.
+//!
+//! The model was trained on requests in lower case with few typing slips. It
+//! copies numbers, and it does no arithmetic it can be trusted with. So a
+//! request in capitals or with two letters swapped is put right before the
+//! model reads it, and the time until a reminder is worked out here from the
+//! request's own words.
+//!
+//! What the user typed is never lost to this. Text a reply copies out of the
+//! request, such as a reminder's message, is copied from what was typed.
+
+use crate::action::Action;
+use crate::bind::settle_webapp;
+use crate::grammar::Lists;
+use crate::hints::{close_edge, open_edge, Hints};
+use crate::policy::{self, Arg};
+use crate::settings::{self, Kind};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+/// The longest reminder, in minutes. As in the `reminder` rule.
+const LONGEST: f64 = 1440.0;
+/// One of `talk::QUESTIONS`.
+const WHEN: &str = "In how many minutes?";
+
+/// One request, as it was typed and as the model gets to read it. Both have
+/// the same number of words.
+pub struct Request {
+    typed: Vec<String>,
+    pub text: String,
+    pub hints: Hints,
+}
+
+impl Request {
+    /// `typed` has been through `prompt::request` already. No word of an
+    /// installed theme or font is taken for a slip.
+    pub fn read(typed: &str, lists: &Lists) -> Request {
+        let lower = one_case(typed);
+        let text = lower.split(' ').map(|word| repaired(word, lists)).collect::<Vec<_>>().join(" ");
+        Request {
+            typed: typed.split(' ').map(String::from).collect(),
+            hints: Hints::from_request(&text),
+            text,
+        }
+    }
+
+    /// The model's actions with what it copied put back as it was typed, and
+    /// the time of a reminder worked out from the request. An error is a
+    /// refusal for the user to read. `dirs` is where installed programs have
+    /// their desktop entries.
+    pub fn settle(&self, actions: Vec<Action>, dirs: &[PathBuf]) -> Result<Vec<Action>, String> {
+        let settled = |action| settle_webapp(self.hints.tidy(action), self.hints.says_terminal(), dirs);
+        let mut actions: Vec<Action> = actions.into_iter().map(settled).collect();
+        self.settle_reminders(&mut actions)?;
+        for action in &actions {
+            self.check_choice(action)?;
+        }
+        for action in &mut actions {
+            if let Action::Cmd { argv } = action {
+                self.restore(argv);
+            }
+        }
+        Ok(actions)
+    }
+
+    /// Some values are one of a few numbers, such as the scaling steps of a
+    /// monitor. Asked for one that is not there, the model can only pick
+    /// another, so "scaling 7" came back as 1.75. If the request has numbers
+    /// and the reply has none of them, the user gets the list instead.
+    fn check_choice(&self, action: &Action) -> Result<(), String> {
+        let picked: Option<(&str, Vec<&str>)> = match action {
+            Action::Cmd { argv } => policy::find(argv).and_then(|rule| {
+                let mut values = argv[rule.prefix.len()..].iter().zip(rule.args);
+                values.find_map(|(value, spec)| match spec {
+                    Arg::OneOf(choices) => Some((value.as_str(), choices.to_vec())),
+                    _ => None,
+                })
+            }),
+            Action::Set { key, to } => settings::find(key).and_then(|setting| match &setting.kind {
+                Kind::Choice(choices) => Some((to.as_str(), choices.iter().map(|(word, _)| *word).collect())),
+                _ => None,
+            }),
+            _ => None,
+        };
+        let Some((value, choices)) = picked else { return Ok(()) };
+        let Ok(number) = value.parse::<f64>() else { return Ok(()) };
+        let said = numbers(&self.text);
+        // 150% is 1.5.
+        if said.is_empty() || said.iter().any(|n| *n == number || *n / 100.0 == number) {
+            return Ok(());
+        }
+        Err(format!("that takes one of these: {}", choices.join(", ")))
+    }
+
+    /// Free text and the names of pictures, as typed.
+    fn restore(&self, argv: &mut [String]) {
+        let Some(rule) = policy::find(argv) else { return };
+        for (value, spec) in argv[rule.prefix.len()..].iter_mut().zip(rule.args) {
+            if !matches!(spec, Arg::Free { .. } | Arg::Media) {
+                continue;
+            }
+            if let Some((start, end)) = self.place_of(value) {
+                let last = end - start - 1;
+                let copied: Vec<&str> = self.typed[start..end]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, word)| {
+                        let word = if i == 0 { open_edge(word) } else { word };
+                        if i == last {
+                            close_edge(word)
+                        } else {
+                            word
+                        }
+                    })
+                    .collect();
+                *value = copied.join(" ");
+            }
+        }
+    }
+
+    /// Which words of the request `text` is a run of.
+    fn place_of(&self, text: &str) -> Option<(usize, usize)> {
+        let read: Vec<&str> = self.text.split(' ').collect();
+        let wanted: Vec<&str> = text.split(' ').collect();
+        let bare = |word: &'_ str| close_edge(open_edge(word)).to_string();
+        let same = |a: &str, b: &str| a == b || bare(a) == bare(b);
+        (0..(read.len() + 1).saturating_sub(wanted.len()))
+            .find(|&start| wanted.iter().zip(&read[start..]).all(|(a, b)| same(a, b)))
+            .map(|start| (start, start + wanted.len()))
+    }
+
+    fn settle_reminders(&self, actions: &mut Vec<Action>) -> Result<(), String> {
+        let mut timed: Vec<&mut Vec<String>> = actions
+            .iter_mut()
+            .filter_map(|action| match action {
+                Action::Cmd { argv } if argv.first().is_some_and(|word| word == "reminder") && argv.get(1).is_some_and(|n| n.parse::<u32>().is_ok()) => Some(argv),
+                _ => None,
+            })
+            .collect();
+        if timed.is_empty() {
+            return Ok(());
+        }
+        let (said, loose) = times(&self.text);
+        // "in 20 minutes to check the 2 hour roast" has one time that says
+        // when. The other is in the message.
+        let messages: Vec<(usize, usize)> = timed.iter().filter_map(|argv| argv.get(2)).filter_map(|text| self.place_of(text)).collect();
+        let outside: Vec<&Length> = said
+            .iter()
+            .filter(|time| !messages.iter().any(|(start, end)| time.start >= *start && time.end <= *end))
+            .collect();
+        let when: Vec<&Length> = match (outside.len(), said.as_slice()) {
+            (n, _) if n == timed.len() => outside,
+            // The model took the time for a part of the message.
+            (0, [only]) if timed.len() == 1 && only.after_in => vec![only],
+            (0, _) => return Ok(()),
+            _ => {
+                // "in 5 minutes to stretch and in 30 to eat". The model
+                // copied each number, or it made one up and has to ask.
+                let copied = |argv: &Vec<String>| {
+                    let written: Option<f64> = argv[1].parse().ok();
+                    outside.iter().map(|time| time.minutes).chain(loose.iter().copied()).any(|said| Some(said) == written)
+                };
+                if !timed.iter().all(|argv| copied(argv)) {
+                    *actions = vec![Action::Ask { question: WHEN.into() }];
+                }
+                return Ok(());
+            }
+        };
+        for (argv, time) in timed.iter_mut().zip(when) {
+            if time.minutes.fract() != 0.0 || !(1.0..=LONGEST).contains(&time.minutes) {
+                return Err("a reminder can be set for 1 minute to 24 hours from now, in whole minutes".into());
+            }
+            argv[1] = format!("{}", time.minutes);
+        }
+        Ok(())
+    }
+}
+
+/// A request in capitals, or With Every Word Capitalized, in lower case.
+/// Anything else is left as typed, and so is a path, where case counts.
+fn one_case(text: &str) -> String {
+    // An address keeps its case too, unless all of it is in capitals.
+    let is_path = |word: &str| word.contains('~') || open_edge(word).starts_with('/') || word.contains('/') && word.chars().any(char::is_lowercase);
+    let spoken: Vec<&str> = text.split(' ').filter(|word| !is_path(word) && word.chars().any(char::is_alphabetic)).collect();
+    let capitals = spoken.iter().all(|word| !word.chars().any(char::is_lowercase));
+    let titled = |word: &&str| {
+        let mut letters = word.chars().filter(|c| c.is_alphabetic());
+        // A word that starts with a digit, such as `10pm`, says nothing either way.
+        word.starts_with(|c: char| c.is_ascii_digit()) || letters.next().is_some_and(char::is_uppercase)
+    };
+    if spoken.is_empty() || !(capitals || spoken.len() >= 2 && spoken.iter().all(titled)) {
+        return text.to_string();
+    }
+    let lower: Vec<String> = text.split(' ').map(|word| if is_path(word) { word.to_string() } else { word.to_lowercase() }).collect();
+    lower.join(" ")
+}
+
+/// Words the training requests use, and whether each is common enough to be
+/// put in place of another. `train/words.py` writes the list.
+fn known_words() -> &'static HashMap<&'static str, bool> {
+    static WORDS: OnceLock<HashMap<&'static str, bool>> = OnceLock::new();
+    WORDS.get_or_init(|| {
+        let line = |line: &'static str| line.strip_prefix('*').map_or((line, false), |word| (word, true));
+        include_str!("words.txt").lines().map(line).collect()
+    })
+}
+
+/// `word` with two swapped neighbours put back, when that makes exactly one
+/// common word: `brigthness` is `brightness`. A word the model knows is left
+/// alone, and so is anything that may be a path, an address or a key chord.
+///
+/// Only swaps are repaired. With a missing or an extra letter one real name
+/// often becomes another: `sntop` is a program, and one letter from `stop`.
+fn repaired(word: &str, lists: &Lists) -> String {
+    let inner = close_edge(open_edge(word));
+    let plain = inner.len() >= 5 && inner.bytes().all(|b| b.is_ascii_lowercase());
+    if !plain || known_words().contains_key(inner) || is_installed(inner, lists) {
+        return word.to_string();
+    }
+    let mut found: Option<String> = None;
+    for at in 0..inner.len() - 1 {
+        let mut letters = inner.as_bytes().to_vec();
+        letters.swap(at, at + 1);
+        let swapped = String::from_utf8(letters).unwrap_or_default();
+        if swapped != inner && known_words().get(swapped.as_str()) == Some(&true) && found.as_ref() != Some(&swapped) && found.replace(swapped).is_some() {
+            return word.to_string();
+        }
+    }
+    found.map_or_else(|| word.to_string(), |right| word.replacen(inner, &right, 1))
+}
+
+fn is_installed(word: &str, lists: &Lists) -> bool {
+    lists
+        .themes
+        .iter()
+        .chain(&lists.fonts)
+        .any(|name| name.split([' ', '-', '_']).any(|part| part.eq_ignore_ascii_case(word)))
+}
+
+/// A length of time a request states, and the words that state it.
+#[derive(Debug, Clone, PartialEq)]
+struct Length {
+    minutes: f64,
+    start: usize,
+    end: usize,
+    /// `in` or `after` stands in front of it.
+    after_in: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Token {
+    Number(f64),
+    Word(String),
+    /// The end of a clause, or something with a meaning not known here.
+    Stop,
+}
+
+/// Splits words into numbers and letters: `2h30m`, `15-minute`, `1.5h`.
+/// Each token carries the place of the word it came from.
+fn tokens(text: &str) -> Vec<(Token, usize)> {
+    let mut out = Vec::new();
+    for (place, word) in text.split(' ').enumerate() {
+        let bare = close_edge(open_edge(word));
+        // A clock time, an address or a file name.
+        let odd = bare.contains([':', '/', '~', '@', '+']) || bare.starts_with('-');
+        if odd {
+            out.push((Token::Stop, place));
+            continue;
+        }
+        let mut rest = bare;
+        while let Some(first) = rest.chars().next() {
+            let digit = |c: char| c.is_ascii_digit() || c == '.';
+            let end = if first.is_ascii_digit() {
+                rest.find(|c| !digit(c)).unwrap_or(rest.len())
+            } else if first.is_alphabetic() {
+                rest.find(|c: char| c.is_ascii_digit() || c == '-' || c == '.').unwrap_or(rest.len())
+            } else {
+                first.len_utf8()
+            };
+            let (piece, after) = rest.split_at(end);
+            rest = after;
+            if first.is_ascii_digit() {
+                out.push((piece.parse().map_or(Token::Stop, Token::Number), place));
+            } else if first.is_alphabetic() {
+                out.push((Token::Word(piece.to_lowercase()), place));
+            } else if first != '-' {
+                out.push((Token::Stop, place));
+            }
+        }
+        // "in 2 hours, 30 minutes" is one time. Any other mark ends a clause.
+        if word.ends_with(['.', ';', '!', '?', ':', ')']) {
+            out.push((Token::Stop, place));
+        }
+    }
+    out
+}
+
+fn small_number(word: &str) -> Option<f64> {
+    const SMALL: &[&str] = &[
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
+    ];
+    SMALL.iter().position(|small| *small == word).map(|at| at as f64 + 1.0)
+}
+
+fn tens(word: &str) -> Option<f64> {
+    const TENS: &[&str] = &["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"];
+    TENS.iter().position(|ten| *ten == word).map(|at| (at as f64 + 2.0) * 10.0)
+}
+
+/// Minutes in one of these.
+fn unit(word: &str) -> Option<f64> {
+    Some(match word {
+        "s" | "sec" | "secs" | "second" | "seconds" => 1.0 / 60.0,
+        "m" | "min" | "mins" | "minute" | "minutes" => 1.0,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 60.0,
+        "d" | "day" | "days" => 1440.0,
+        "week" | "weeks" => 10080.0,
+        _ => return None,
+    })
+}
+
+/// Reads one length of time from a list of tokens.
+struct Reader<'a> {
+    tokens: &'a [(Token, usize)],
+    at: usize,
+}
+
+impl Reader<'_> {
+    fn word(&self, ahead: usize) -> &str {
+        match self.tokens.get(self.at + ahead) {
+            Some((Token::Word(word), _)) => word,
+            _ => "",
+        }
+    }
+
+    /// Steps past `phrase` if it comes next.
+    fn eat(&mut self, phrase: &str) -> bool {
+        let there = phrase.split(' ').enumerate().all(|(ahead, word)| self.word(ahead) == word);
+        if there {
+            self.at += phrase.split(' ').count();
+        }
+        there
+    }
+
+    /// `90`, `1.5`, `forty five`, `a couple of`, or `an`.
+    fn number(&mut self) -> Option<f64> {
+        if let Some((Token::Number(n), _)) = self.tokens.get(self.at) {
+            self.at += 1;
+            return Some(*n);
+        }
+        if self.eat("a couple of") || self.eat("a couple") || self.eat("couple of") {
+            return Some(2.0);
+        }
+        if let Some(ten) = tens(self.word(0)) {
+            self.at += 1;
+            let one = small_number(self.word(0)).filter(|n| *n < 10.0);
+            self.at += usize::from(one.is_some());
+            return Some(ten + one.unwrap_or(0.0));
+        }
+        let small = small_number(self.word(0)).or(matches!(self.word(0), "a" | "an").then_some(1.0))?;
+        self.at += 1;
+        Some(small)
+    }
+
+    fn half(&mut self) -> f64 {
+        if self.eat("and a half") || self.eat("and half") {
+            0.5
+        } else if self.eat("and a quarter") {
+            0.25
+        } else {
+            0.0
+        }
+    }
+
+    /// A number and its unit, and the size of the unit.
+    fn part(&mut self) -> Option<(f64, f64)> {
+        for (phrase, share) in [
+            ("half an hour", 0.5),
+            ("half hour", 0.5),
+            ("a half hour", 0.5),
+            ("half a minute", 0.5 / 60.0),
+            ("half a day", 12.0),
+            ("a quarter of an hour", 0.25),
+            ("quarter of an hour", 0.25),
+            ("a quarter hour", 0.25),
+            ("three quarters of an hour", 0.75),
+        ] {
+            if self.eat(phrase) {
+                return Some((share * 60.0, 60.0));
+            }
+        }
+        let start = self.at;
+        let mut n = self.number()?;
+        if self.eat("quarters of an hour") {
+            return Some((n * 15.0, 60.0));
+        }
+        n += self.half();
+        let Some(size) = unit(self.word(0)) else {
+            self.at = start;
+            return None;
+        };
+        self.at += 1;
+        n += self.half();
+        Some((n * size, size))
+    }
+
+    /// Parts that get smaller are one length: `1 hour and 20 minutes`.
+    fn length(&mut self) -> Option<f64> {
+        let (mut total, mut size) = self.part()?;
+        loop {
+            let before = self.at;
+            // "1 hour 30" leaves the minutes to the reader.
+            if let (true, Some((Token::Number(n), _)), "" | "to" | "for" | "about") = (size == 60.0, self.tokens.get(self.at), self.word(1)) {
+                if n.fract() == 0.0 && *n < 60.0 && !matches!(self.tokens.get(self.at + 1), Some((Token::Number(_), _))) {
+                    self.at += 1;
+                    return Some(total + n);
+                }
+            }
+            let _ = self.eat("and");
+            match self.part() {
+                Some((more, smaller)) if smaller < size => {
+                    total += more;
+                    size = smaller;
+                }
+                _ => {
+                    self.at = before;
+                    return Some(total);
+                }
+            }
+        }
+    }
+}
+
+/// Every length of time in the request that says one thing only, and the
+/// numbers that are no part of one. A time before something else is left
+/// out, and so is one that repeats.
+fn times(text: &str) -> (Vec<Length>, Vec<f64>) {
+    let tokens = tokens(text);
+    let mut reader = Reader { tokens: &tokens, at: 0 };
+    let (mut said, mut loose) = (Vec::new(), Vec::new());
+    while reader.at < tokens.len() {
+        let from = reader.at;
+        let Some(minutes) = reader.length() else {
+            reader.at = from;
+            match reader.number() {
+                // "a" is one of something, and not a number the model copies.
+                Some(n) => loose.extend((!matches!(&tokens[from].0, Token::Word(word) if word == "a" || word == "an")).then_some(n)),
+                None => reader.at = from + 1,
+            }
+            continue;
+        };
+        let word_at = |at: Option<usize>| match at.and_then(|at| tokens.get(at)) {
+            Some((Token::Word(word), _)) => word.as_str(),
+            // "1 hour 30 45" says nothing.
+            Some((Token::Number(_), _)) => "?",
+            _ => "",
+        };
+        let (previous, next) = (word_at(from.checked_sub(1)), word_at(Some(reader.at)));
+        let after_in = matches!(previous, "in" | "after" | "within");
+        let unclear = matches!(previous, "every" | "each" | "last") || matches!(next, "before" | "ago" | "past" | "til" | "till" | "until" | "earlier" | "?");
+        // "take a second look", "once a day"
+        let article = matches!(tokens[from], (Token::Word(ref word), _) if word == "a") && reader.at - from == 2 && !after_in;
+        if unclear || article {
+            continue;
+        }
+        said.push(Length {
+            // Thirds of a minute do not add up in binary.
+            minutes: (minutes * 1000.0).round() / 1000.0,
+            start: tokens[from].1,
+            end: tokens[reader.at - 1].1 + 1,
+            after_in,
+        });
+    }
+    (said, loose)
+}
+
+/// The numbers in the request. One that is part of a name, as in `4k` and
+/// `h264`, is not among them.
+fn numbers(text: &str) -> Vec<f64> {
+    let tokens = tokens(text);
+    let mut reader = Reader { tokens: &tokens, at: 0 };
+    let mut out = Vec::new();
+    while reader.at < tokens.len() {
+        let from = reader.at;
+        let Some(n) = reader.number() else {
+            reader.at = from + 1;
+            continue;
+        };
+        let n = n + reader.half();
+        let place = tokens[from].1;
+        let after = match tokens.get(reader.at) {
+            Some((Token::Word(word), at)) if *at == place => word.as_str(),
+            _ => "",
+        };
+        let glued_before = from > 0 && tokens[from - 1].1 == place && matches!(tokens[from - 1].0, Token::Word(_));
+        let article = matches!(&tokens[from].0, Token::Word(word) if word == "a" || word == "an");
+        if !article && !glued_before && matches!(after, "" | "x" | "g" | "ghz" | "finger" | "fingers") {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// Minutes as people say them: `90` is `1 hour 30 minutes`.
+pub fn spoken_minutes(minutes: u32) -> String {
+    let plural = |n: u32, word: &str| if n == 1 { format!("1 {word}") } else { format!("{n} {word}s") };
+    match (minutes / 60, minutes % 60) {
+        (0, m) => plural(m, "minute"),
+        (h, 0) => plural(h, "hour"),
+        (h, m) => format!("{} {}", plural(h, "hour"), plural(m, "minute")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action::BindTarget;
+    use crate::prompt;
+
+    fn lists() -> Lists {
+        Lists {
+            themes: vec!["Tokyo Night".into(), "Catppuccin Latte".into(), "Oblivoin".into()],
+            fonts: vec!["JetBrainsMono Nerd Font".into()],
+        }
+    }
+
+    fn read(typed: &str) -> Request {
+        Request::read(&prompt::request(typed), &lists())
+    }
+
+    fn cmd(argv: &[&str]) -> Action {
+        Action::Cmd {
+            argv: argv.iter().map(|word| word.to_string()).collect(),
+        }
+    }
+
+    /// The reminders left of the model's, as `minutes message`, or `ask` or `refused`.
+    fn reminders(typed: &str, model: &[&[&str]]) -> Vec<String> {
+        let actions = model
+            .iter()
+            .map(|args| {
+                let mut argv = vec!["reminder"];
+                argv.extend(*args);
+                cmd(&argv)
+            })
+            .collect();
+        match read(typed).settle(actions, &[]) {
+            Err(why) => {
+                assert!(why.contains("24 hours"), "{why}");
+                vec!["refused".into()]
+            }
+            Ok(actions) => actions
+                .into_iter()
+                .map(|action| match action {
+                    Action::Cmd { argv } => argv[1..].join(" "),
+                    Action::Ask { question } => {
+                        assert!(crate::talk::QUESTIONS.contains(&question.as_str()));
+                        "ask".into()
+                    }
+                    other => panic!("{other:?}"),
+                })
+                .collect(),
+        }
+    }
+
+    fn minutes(typed: &str) -> Vec<f64> {
+        times(&read(typed).text).0.iter().map(|time| time.minutes).collect()
+    }
+
+    #[test]
+    fn capitals_are_read_in_lower_case() {
+        for (typed, text) in [
+            ("BAR BOTTOM", "bar bottom"),
+            ("TURN OFF WI-FI!", "turn off wi-fi!"),
+            ("Move The Bar To The Left", "move the bar to the left"),
+            ("Bar Bottom", "bar bottom"),
+            ("Remind Me In 10 Minutes", "remind me in 10 minutes"),
+            ("SET BRIGHTNESS TO 40%", "set brightness to 40%"),
+            ("BIND SUPER+F TO HTTPS://EXAMPLE.COM/NEWS", "bind super+f to https://example.com/news"),
+        ] {
+            assert_eq!(read(typed).text, text);
+        }
+        // A capital in the usual place is how the training requests look too.
+        for same in [
+            "Move the bar to the left",
+            "bind SUPER+F to Firefox",
+            "use Tokyo Night",
+            "Nord",
+            "remind me to call Sam",
+            "40%",
+            "",
+        ] {
+            assert_eq!(read(same).text, same);
+        }
+    }
+
+    #[test]
+    fn a_path_or_an_address_keeps_its_case() {
+        assert_eq!(read("SET BACKGROUND TO ~/Pictures/Wall.PNG").text, "set background to ~/Pictures/Wall.PNG");
+        assert_eq!(read("SET BACKGROUND TO /Home/ME/A.png").text, "set background to /Home/ME/A.png");
+        assert_eq!(read("Please Open Https://example.com/AbC").text, "please open Https://example.com/AbC");
+    }
+
+    #[test]
+    fn two_swapped_letters_are_put_back() {
+        for (typed, text) in [
+            ("set brihgtness to 40%", "set brightness to 40%"),
+            ("trun off the touchapd", "trun off the touchpad"),
+            ("move the bar to the rihgt.", "move the bar to the right."),
+            ("\"brihgtness\" up", "\"brightness\" up"),
+            ("BRIHGTNESS UP", "brightness up"),
+        ] {
+            assert_eq!(read(typed).text, text);
+        }
+    }
+
+    #[test]
+    fn a_word_that_may_be_a_name_is_left_alone() {
+        for same in [
+            // Known words, and names the training requests never had.
+            "set brightness to 40%",
+            "open sntop",
+            "bind super+g to zathura",
+            // Paths, addresses, chords and anything with a digit in it.
+            "use ~/brihgtness",
+            "open brihgtness.com",
+            "bind super+brihgtness to lock",
+            "use brihgtness2",
+            // The name of a theme on this machine.
+            "use oblivoin",
+            // A missing or an extra letter is the model's to read.
+            "set brightnes to 40%",
+            // A capital inside the request marks a name.
+            "open Brihgtness",
+        ] {
+            assert_eq!(read(same).text, same);
+        }
+    }
+
+    #[test]
+    fn no_known_word_is_ever_changed_and_every_repair_is_a_known_one() {
+        let words = known_words();
+        assert!(words.len() > 2000, "{}", words.len());
+        for word in words.keys() {
+            assert!(word.len() >= 5 && word.bytes().all(|b| b.is_ascii_lowercase()), "{word}");
+            assert_eq!(repaired(word, &Lists::default()), *word);
+        }
+        // A swap at any place in a common word gives that word back, another
+        // word that is known, or stays as it is.
+        for (word, _) in words.iter().filter(|(_, common)| **common) {
+            for at in 0..word.len() - 1 {
+                let mut slip = word.as_bytes().to_vec();
+                slip.swap(at, at + 1);
+                let slip = String::from_utf8(slip).unwrap();
+                let read = repaired(&slip, &Lists::default());
+                assert!(read == *word || read == slip, "{slip} became {read}, not {word}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_the_reply_copies_comes_out_as_it_was_typed() {
+        let request = read("REMIND ME IN 20 MINUTES TO CALL SAM O'NEIL!");
+        let got = request.settle(vec![cmd(&["reminder", "20", "call sam o'neil"])], &[]).unwrap();
+        assert_eq!(got, [cmd(&["reminder", "20", "CALL SAM O'NEIL"])]);
+        // The repair is for the model to read, and never for the user's words.
+        let request = read("remind me in 5 minutes to chekc \"brihgtness\"");
+        assert_eq!(request.text, "remind me in 5 minutes to check \"brightness\"");
+        let got = request.settle(vec![cmd(&["reminder", "5", "check \"brightness"])], &[]).unwrap();
+        assert_eq!(got, [cmd(&["reminder", "5", "chekc \"brihgtness"])]);
+        // A picture is found by the name it has on disk.
+        let request = read("Use Sunset Beach As Wallpaper");
+        let got = request.settle(vec![cmd(&["theme", "bg", "set", "sunset beach"])], &[]).unwrap();
+        assert_eq!(got, [cmd(&["theme", "bg", "set", "Sunset Beach"])]);
+        // Nothing else of a command is touched.
+        let request = read("TOKYO NIGHT AND BAR BOTTOM");
+        let actions = vec![cmd(&["theme", "set", "Tokyo Night"]), cmd(&["bar", "position", "bottom"])];
+        assert_eq!(request.settle(actions.clone(), &[]).unwrap(), actions);
+    }
+
+    #[test]
+    fn both_readings_have_the_same_words() {
+        for typed in ["REMIND ME", "a  b\tc", "Use Brihgtness, Please", "", " x "] {
+            let request = read(typed);
+            assert_eq!(request.typed.len(), request.text.split(' ').count(), "{typed}");
+        }
+    }
+
+    #[test]
+    fn lengths_of_time_are_read() {
+        for (typed, wanted) in [
+            ("in 20 minutes", 20.0),
+            ("in 1 hr 20 min", 80.0),
+            ("in an hour and 15 minutes", 75.0),
+            ("in two and a half hours", 150.0),
+            ("in 1.5h", 90.0),
+            ("in 1.5 hours", 90.0),
+            ("in 2h30m", 150.0),
+            ("in 2h 30m.", 150.0),
+            ("in 3 quarters of an hour", 45.0),
+            ("in three quarters of an hour", 45.0),
+            ("in half an hour", 30.0),
+            ("in a half hour", 30.0),
+            ("in a quarter of an hour", 15.0),
+            ("in an hour and a half", 90.0),
+            ("in an hour and a quarter", 75.0),
+            ("in one and a half hours", 90.0),
+            ("in a minute", 1.0),
+            ("in a couple of minutes", 2.0),
+            ("in a couple hours", 120.0),
+            ("in 120 seconds", 2.0),
+            ("in four hours", 240.0),
+            ("in 1 hour 5 minutes", 65.0),
+            ("in 1 hour, 5 minutes", 65.0),
+            ("in 1 hour 30", 90.0),
+            ("in 1 hour 30 to stretch", 90.0),
+            ("in 0.5 hours", 30.0),
+            ("in ninety minutes", 90.0),
+            ("in forty-five minutes", 45.0),
+            ("in forty five minutes", 45.0),
+            ("a 15-minute timer", 15.0),
+            ("in 24 hours", 1440.0),
+            ("in a day", 1440.0),
+            ("in half a day", 720.0),
+            ("IN 20 MINS", 20.0),
+            ("in 90 seconds", 1.5),
+            ("in 0 minutes", 0.0),
+        ] {
+            assert_eq!(minutes(typed), [wanted], "{typed}");
+        }
+        assert_eq!(minutes("in 5 minutes and then in 2 hours"), [5.0, 120.0]);
+    }
+
+    #[test]
+    fn what_is_no_length_of_time_is_left_alone() {
+        for typed in [
+            "at 5pm",
+            "at 14:30",
+            "in 1:30",
+            "in 5",
+            "in a few minutes",
+            "every 20 minutes",
+            "10 minutes before the call",
+            "take a second look",
+            "three times a day",
+            "set gaps to 10",
+            "use ~/20 minutes",
+            "in 1 hour 30 45",
+            "5 m/s",
+            "",
+        ] {
+            let got = minutes(typed);
+            assert!(got.is_empty(), "{typed}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn the_time_of_a_reminder_comes_from_the_request() {
+        for (typed, model, wanted) in [
+            // The model's sums are not used.
+            ("remind me in 6 hours to eat", ["60", "eat"], "360 eat"),
+            ("remind me in an hour and a half to stretch", ["60", "stretch"], "90 stretch"),
+            ("REMIND ME IN 2H30M TO EAT", ["23", "eat"], "150 EAT"),
+            ("remind me to call sam in 45 minutes", ["4", "call sam"], "45 call sam"),
+            // A time in the message does not say when.
+            (
+                "remind me in 20 minutes to check the 2 hour roast",
+                ["20", "check the 2 hour roast"],
+                "20 check the 2 hour roast",
+            ),
+            (
+                "remind me to start the 2 hour roast in 20 minutes",
+                ["120", "start the 2 hour roast"],
+                "20 start the 2 hour roast",
+            ),
+            // The model put the time into the message.
+            ("remind me to stretch in 3 hours", ["3", "stretch in 3 hours"], "180 stretch in 3 hours"),
+            // Nothing here can be read without it.
+            ("remind me in 5 to check the oven", ["5", "check the oven"], "5 check the oven"),
+            ("remind me in a few minutes to stretch", ["5", "stretch"], "5 stretch"),
+        ] {
+            assert_eq!(reminders(typed, &[&model]), [wanted], "{typed}");
+        }
+        assert_eq!(reminders("set a 25 minute timer", &[&["25"]]), ["25"]);
+    }
+
+    #[test]
+    fn a_time_a_reminder_cannot_have_is_refused() {
+        for typed in [
+            "remind me in 30 hours to call",
+            "remind me in 2000 minutes to call",
+            "remind me in 0 minutes to call",
+            "remind me in 10 seconds to call",
+            "remind me in 90 seconds to call",
+            "remind me in 2 days to call",
+            "remind me in a week to call",
+        ] {
+            assert_eq!(reminders(typed, &[&["30", "call"]]), ["refused"], "{typed}");
+        }
+        assert_eq!(reminders("remind me in 24 hours to call", &[&["24", "call"]]), ["1440 call"]);
+        assert_eq!(reminders("remind me in 60 seconds to call", &[&["60", "call"]]), ["1 call"]);
+    }
+
+    #[test]
+    fn two_reminders_get_their_own_times() {
+        let two = "remind me in 1 hour to eat and in 2 hours to sleep";
+        assert_eq!(reminders(two, &[&["1", "eat"], &["2", "sleep"]]), ["60 eat", "120 sleep"]);
+        // The second time has no unit, so the model's numbers are used, and
+        // both are in the request.
+        let short = "remind me in 5 minutes to stretch and in 30 to eat";
+        assert_eq!(reminders(short, &[&["5", "stretch"], &["30", "eat"]]), ["5 stretch", "30 eat"]);
+        // One of these is in neither place.
+        assert_eq!(reminders(short, &[&["5", "stretch"], &["35", "eat"]]), ["ask"]);
+        // One time for two things.
+        let shared = "in 20 minutes remind me to eat and remind me to sleep";
+        assert_eq!(reminders(shared, &[&["20", "eat"], &["20", "sleep"]]), ["20 eat", "20 sleep"]);
+        // Two times for one thing. Which one was meant is not known here.
+        let unsure = "remind me in 20 minutes or in 1 hour to eat";
+        assert_eq!(reminders(unsure, &[&["60", "eat"]]), ["60 eat"]);
+        assert_eq!(reminders(unsure, &[&["80", "eat"]]), ["ask"]);
+    }
+
+    #[test]
+    fn other_actions_and_the_other_reminder_commands_pass() {
+        let request = read("show my reminders for the next 2 hours");
+        for action in [
+            cmd(&["reminder", "show"]),
+            cmd(&["reminder", "clear"]),
+            cmd(&["bar", "position", "top"]),
+            Action::Ask { question: WHEN.into() },
+            Action::Bind {
+                keys: "SUPER + R".into(),
+                label: "Reminders".into(),
+                target: BindTarget::Run(vec!["reminder".into(), "show".into()]),
+            },
+        ] {
+            assert_eq!(request.settle(vec![action.clone()], &[]).unwrap(), [action]);
+        }
+    }
+
+    #[test]
+    fn a_number_that_is_not_on_offer_is_refused_with_what_is() {
+        let scale = |to: &str| cmd(&["hyprland", "monitor", "scaling", to]);
+        let band = |to: &str| cmd(&["network", "band", to]);
+        let swipe = |to: &str| Action::Set {
+            key: "gesture.workspace_swipe".into(),
+            to: to.into(),
+        };
+        for (typed, action) in [
+            ("scaling 7", scale("1.75")),
+            ("scaling 0.5", scale("1.5")),
+            ("scale 1.33", scale("1.6")),
+            ("scale the display to 110%", scale("1.25")),
+            ("wifi band 3ghz", band("2.4")),
+            ("workspace swipe with 5 fingers", swipe("3")),
+            ("five finger swipe between workspaces", swipe("4")),
+        ] {
+            let why = read(typed).settle(vec![action], &[]).unwrap_err();
+            assert!(why.starts_with("that takes one of these: "), "{typed}: {why}");
+        }
+        for (typed, action) in [
+            ("scaling 1.5", scale("1.5")),
+            ("scale the display to 150%", scale("1.5")),
+            ("scale 2x", scale("2")),
+            ("scaling one and a half", scale("1.5")),
+            ("double the scaling", scale("2")),
+            ("double the scaling of my 4k monitor", scale("2")),
+            ("scale it up by 10%", scale("up")),
+            ("wifi only on 5ghz", band("5")),
+            ("wifi on 2.4 ghz", band("2.4")),
+            ("three finger swipe between workspaces", swipe("3")),
+            ("4-finger swipe between workspaces", swipe("4")),
+            ("no swipe with 3 fingers", swipe("off")),
+        ] {
+            assert_eq!(read(typed).settle(vec![action.clone()], &[]).unwrap(), [action], "{typed}");
+        }
+    }
+
+    #[test]
+    fn minutes_are_shown_as_people_say_them() {
+        for (minutes, spoken) in [
+            (1, "1 minute"),
+            (45, "45 minutes"),
+            (60, "1 hour"),
+            (61, "1 hour 1 minute"),
+            (90, "1 hour 30 minutes"),
+            (360, "6 hours"),
+            (1440, "24 hours"),
+        ] {
+            assert_eq!(spoken_minutes(minutes), spoken);
+        }
+    }
+
+    /// Every reminder in the test files has the time this reads out of its
+    /// request, and no answer there is changed or refused.
+    #[test]
+    fn agrees_with_the_test_files() {
+        #[derive(serde::Deserialize)]
+        struct Row {
+            request: String,
+            answer: String,
+            #[serde(default)]
+            themes: Vec<String>,
+            #[serde(default)]
+            fonts: Vec<String>,
+        }
+        let (mut rows, mut timed) = (0, 0);
+        for file in std::fs::read_dir("train").unwrap().map(|entry| entry.unwrap().path()) {
+            if file.extension().is_none_or(|ending| ending != "jsonl") {
+                continue;
+            }
+            for line in std::fs::read_to_string(&file).unwrap().lines().filter(|line| !line.trim().is_empty()) {
+                let row: Row = serde_json::from_str(line).unwrap();
+                let lists = Lists {
+                    themes: row.themes,
+                    fonts: row.fonts,
+                };
+                let request = Request::read(&prompt::request(&row.request), &lists);
+                let actions = crate::wire::parse(&row.answer).unwrap();
+                // `Hints::tidy` has tests of its own.
+                if actions.iter().any(|action| matches!(action, Action::Bind { .. })) {
+                    continue;
+                }
+                rows += 1;
+                timed += usize::from(row.answer.starts_with("[\"reminder\",\"") && !times(&request.text).0.is_empty());
+                let settled = request.settle(actions.clone(), &[]).unwrap_or_else(|why| panic!("{}: {why}", row.request));
+                assert_eq!(crate::wire::render(&settled), row.answer, "{}", row.request);
+            }
+        }
+        assert!(rows > 1000 && timed > 40, "{rows} rows, {timed} with a time");
+    }
+}

@@ -20,6 +20,7 @@ mod plan;
 mod policy;
 mod prompt;
 mod renames;
+mod request;
 mod routes;
 mod session;
 mod settings;
@@ -36,6 +37,7 @@ use hints::Hints;
 use lists::Sources;
 use model::Model;
 use plan::Outcome;
+use request::Request;
 use serde_json::json;
 use setup::ModelState;
 use std::io::IsTerminal;
@@ -136,13 +138,10 @@ pub fn grammar_for(wire: u32, lists: &Lists) -> StaticGrammar {
 /// One request through the model and the planner. Returns the event that
 /// goes to the box. A plan is saved on the way, as the one on screen.
 fn answer(request: &str, model: &Model, lists: &Lists, grammar: &StaticGrammar, catalog: &Catalog, sys: &dyn System) -> Result<(serde_json::Value, model::Timing), String> {
-    let hints = Hints::from_request(request);
-    let (reply, timing) = model.reply(lists, &grammar.for_request(&hints), request)?;
+    let request = Request::read(request, lists);
+    let (reply, timing) = model.reply(lists, &grammar.for_request(&request.hints), &request.text)?;
     let dirs = Paths::from_env()?.app_dirs;
-    let actions: Vec<Action> = wire::parse_as(model.wire_version(), &reply, timing.ended != 0)?
-        .into_iter()
-        .map(|action| bind::settle_webapp(hints.tidy(action), hints.says_terminal(), &dirs))
-        .collect();
+    let actions = request.settle(wire::parse_as(model.wire_version(), &reply, timing.ended != 0)?, &dirs)?;
     Ok((outcome(&actions, catalog, sys)?, timing))
 }
 
@@ -331,8 +330,8 @@ fn propose_json(action_json: &str, sys: &dyn System) -> Result<(), String> {
 fn grammar_for_this_machine(sys: &dyn System, wire: u32, request: &str) -> Result<(), String> {
     let paths = Paths::from_env()?;
     let read = lists::read(sys, &paths, &Sources::from_env(&paths))?;
-    let hints = Hints::from_request(&prompt::request(request));
-    print!("{}", grammar_for(wire, &read.lists).for_request(&hints));
+    let request = Request::read(&prompt::request(request), &read.lists);
+    print!("{}", grammar_for(wire, &read.lists).for_request(&request.hints));
     Ok(())
 }
 
@@ -512,23 +511,24 @@ fn eval(file: &str) -> Result<(), String> {
             themes: case.themes,
             fonts: case.fonts,
         });
-        let request = prompt::request(&case.request);
-        let hints = Hints::from_request(&request);
+        let typed = prompt::request(&case.request);
         // Score what the user would get, so a request that needs no model
-        // and the fix-ups after the model count too. Whatever form the model
+        // and the fix-ups around the model count too. Whatever form the model
         // writes, the score is taken on the JSON form, which the test files
         // are written in. No program counts as installed here.
-        let (reply, timing) = match fast::for_machine(&request, &lists, &|_| true) {
+        let (reply, timing) = match fast::for_machine(&typed, &lists, &|_| true) {
             Some(actions) => (wire::render(&actions), model::Timing::default()),
             None => {
-                let grammar = StaticGrammar::of(model.wire_version(), &lists, &|_| true).for_request(&hints);
-                let (reply, timing) = model.reply(&lists, &grammar, &request)?;
-                let reply = wire::parse_as(model.wire_version(), &reply, timing.ended != 0)
-                    .map(|actions| {
-                        let settled = actions.into_iter().map(|a| bind::settle_webapp(hints.tidy(a), hints.says_terminal(), &[]));
-                        wire::render(&settled.collect::<Vec<_>>())
-                    })
-                    .unwrap_or(reply);
+                let request = Request::read(&typed, &lists);
+                let grammar = StaticGrammar::of(model.wire_version(), &lists, &|_| true).for_request(&request.hints);
+                let (reply, timing) = model.reply(&lists, &grammar, &request.text)?;
+                let reply = match wire::parse_as(model.wire_version(), &reply, timing.ended != 0) {
+                    Ok(actions) => match request.settle(actions, &[]) {
+                        Ok(actions) => wire::render(&actions),
+                        Err(why) => json!({ "refused": why }).to_string(),
+                    },
+                    Err(_) => reply,
+                };
                 (reply, timing)
             }
         };

@@ -746,7 +746,10 @@ pub fn check(setting: &Setting, to: &str) -> Result<(), String> {
         },
         Kind::Percent => {
             let moved = to.strip_prefix("up ").or_else(|| to.strip_prefix("down "));
-            percent(moved.unwrap_or(to)).filter(|n| moved.is_none() || *n > 0).map(|_| ()).ok_or_else(bad)
+            let known = percent(moved.unwrap_or(to)).filter(|n| moved.is_none() || *n > 0);
+            known
+                .map(|_| ())
+                .ok_or_else(|| format!("{} takes 0% to 100%, and `{to}` is not in that range", setting.name))
         }
     }
 }
