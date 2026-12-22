@@ -2,7 +2,7 @@
 //!
 //! The model was trained on requests in lower case with few typing slips. It
 //! copies numbers, and it does no arithmetic it can be trusted with. So a
-//! request in capitals or with two letters swapped is put right before the
+//! request in capitals or with a typing slip in it is put right before the
 //! model reads it, and the time until a reminder is worked out here from the
 //! request's own words.
 //!
@@ -15,7 +15,7 @@ use crate::grammar::Lists;
 use crate::hints::{capital, close_edge, open_edge, site, Hints};
 use crate::policy::{self, Arg};
 use crate::settings::{self, Kind};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -37,10 +37,11 @@ pub struct Request {
 
 impl Request {
     /// `typed` has been through `prompt::request` already. No word of an
-    /// installed theme or font is taken for a slip.
-    pub fn read(typed: &str, lists: &Lists) -> Request {
-        let lower = one_case(typed);
-        let text = lower.split(' ').map(|word| repaired(word, lists)).collect::<Vec<_>>().join(" ");
+    /// installed theme or font is taken for a slip, and no program for which
+    /// `here` says that this machine has it.
+    pub fn read(typed: &str, lists: &Lists, here: &dyn Fn(&str) -> bool) -> Request {
+        let typed = typed.splitn(greeting(typed) + 1, ' ').last().unwrap_or(typed);
+        let text = repair(&one_case(typed), lists, here);
         Request {
             typed: typed.split(' ').map(String::from).collect(),
             hints: Hints::from_request(&text),
@@ -379,28 +380,118 @@ pub fn is_known(word: &str) -> bool {
     known_words().contains_key(word)
 }
 
-/// `word` with two swapped neighbours put back, when that makes exactly one
-/// common word: `brigthness` is `brightness`. A word the model knows is left
-/// alone, and so is anything that may be a path, an address or a key chord.
-///
-/// Only swaps are repaired. With a missing or an extra letter one real name
-/// often becomes another: `sntop` is a program, and one letter from `stop`.
-fn repaired(word: &str, lists: &Lists) -> String {
-    let inner = close_edge(open_edge(word));
-    let plain = inner.len() >= 5 && inner.bytes().all(|b| b.is_ascii_lowercase());
-    if !plain || known_words().contains_key(inner) || is_installed(inner, lists) {
-        return word.to_string();
+/// Words and program names that are one letter away from a common word.
+/// `train/slips.py` goes through every such slip and writes down the real ones.
+fn is_real(word: &str) -> bool {
+    static WORDS: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    WORDS.get_or_init(|| include_str!("real.txt").lines().collect()).contains(word)
+}
+
+/// The words of a request with one typing slip in each put right, when that
+/// makes exactly one common word: `brigthness` and `brightnes` are both
+/// `brightness`. A word the model knows is left alone, and so is anything that
+/// may be a path, an address or a key chord, any word or program name in
+/// `real.txt`, and a program that is on this machine, which `here` tells.
+fn repair(text: &str, lists: &Lists, here: &dyn Fn(&str) -> bool) -> String {
+    const MODS: &[&str] = &["super", "win", "windows", "meta", "mod", "shift", "alt", "ctrl", "control"];
+    const OPENS: &[&str] = &[
+        "open",
+        "opens",
+        "launch",
+        "launches",
+        "start",
+        "starts",
+        "run",
+        "runs",
+        "pin",
+        "unpin",
+        "install",
+        "uninstall",
+        "app",
+        "application",
+        "autostart",
+        "add",
+        "remove",
+    ];
+    let words: Vec<&str> = text.split(' ').collect();
+    let bare: Vec<&str> = words.iter().map(|word| close_edge(open_edge(word))).collect();
+    let keys = bare.iter().any(|word| word.split(['+', '-']).next().is_some_and(|first| MODS.contains(&first)));
+    let fixed = words.iter().enumerate().map(|(i, word)| {
+        // Where a request names a program, an unknown word is most likely a
+        // name. Only a missing letter is put right there.
+        let after = i > 0 && (OPENS.contains(&bare[i - 1]) || keys && ["to", "for"].contains(&bare[i - 1]));
+        let last = keys && (i + 1 == words.len() || word.ends_with([',', ';']));
+        let before = bare.get(i + 1).is_some_and(|next| ["app", "autostart", "startup"].contains(next));
+        match repaired(bare[i], after || last || before, lists) {
+            Some(right) if !here(bare[i]) => word.replacen(bare[i], right, 1),
+            _ => word.to_string(),
+        }
+    });
+    fixed.collect::<Vec<_>>().join(" ")
+}
+
+/// The one common word `word` is a slip of, if there is one.
+fn repaired(word: &str, may_be_a_name: bool, lists: &Lists) -> Option<&'static str> {
+    let plain = word.len() >= 4 && word.bytes().all(|b| b.is_ascii_lowercase());
+    if !plain || known_words().contains_key(word) || is_installed(word, lists) {
+        return None;
     }
-    let mut found: Option<String> = None;
-    for at in 0..inner.len() - 1 {
-        let mut letters = inner.as_bytes().to_vec();
-        letters.swap(at, at + 1);
-        let swapped = String::from_utf8(letters).unwrap_or_default();
-        if swapped != inner && known_words().get(swapped.as_str()) == Some(&true) && found.as_ref() != Some(&swapped) && found.replace(swapped).is_some() {
-            return word.to_string();
+    let only = |found: Vec<&'static str>| if let [one] = found[..] { Some(one) } else { None };
+    if word.len() >= 5 {
+        let mut swaps: Vec<&'static str> = Vec::new();
+        for at in 0..word.len() - 1 {
+            let mut letters = word.as_bytes().to_vec();
+            letters.swap(at, at + 1);
+            let swapped = String::from_utf8(letters).unwrap_or_default();
+            if let Some((right, true)) = known_words().get_key_value(swapped.as_str()) {
+                if swapped != word && !swaps.contains(right) {
+                    swaps.push(right);
+                }
+            }
+        }
+        if !swaps.is_empty() {
+            return only(swaps);
         }
     }
-    found.map_or_else(|| word.to_string(), |right| word.replacen(inner, &right, 1))
+    if is_real(word) {
+        return None;
+    }
+    // A missing letter, then one too many, then a wrong one. People seldom get
+    // the first letter wrong or put one in front, and names are made that way.
+    let near = |len: usize, any_start: bool| -> Vec<&'static str> {
+        let words = known_words().iter().filter(|(right, common)| **common && right.len() == len);
+        words
+            .map(|(right, _)| *right)
+            .filter(|right| (any_start || right.as_bytes()[0] == word.as_bytes()[0]) && distance(word, right) == 1)
+            .collect()
+    };
+    let mut found = near(word.len() + 1, true);
+    if found.is_empty() && word.len() >= 5 && !may_be_a_name {
+        found = near(word.len() - 1, false);
+        if found.is_empty() {
+            found = near(word.len(), false);
+        }
+    }
+    only(found)
+}
+
+/// How many words at the start of a request only call Makase: `hey makase,`.
+fn greeting(typed: &str) -> usize {
+    const HELLO: &[&str] = &["hey", "hi", "hello", "ok", "okay", "yo"];
+    let words: Vec<&str> = typed.split(' ').collect();
+    let is = |at: usize, wanted: &[&str]| words.get(at).is_some_and(|word| wanted.contains(&close_edge(word).to_lowercase().as_str()));
+    let comma = |at: usize| words.get(at).is_some_and(|word| word.ends_with([',', '!']));
+    let count = match () {
+        _ if is(0, HELLO) && is(1, &["makase"]) => 2,
+        // HEY is a mail service, so without a comma it may be the subject.
+        _ if (is(0, HELLO) || is(0, &["makase"])) && comma(0) => 1,
+        _ => 0,
+    };
+    if count < words.len() {
+        count
+    } else {
+        0
+    }
 }
 
 fn is_installed(word: &str, lists: &Lists) -> bool {
@@ -767,7 +858,7 @@ mod tests {
     }
 
     fn read(typed: &str) -> Request {
-        Request::read(&prompt::request(typed), &lists())
+        Request::read(&prompt::request(typed), &lists(), &|_| false)
     }
 
     fn cmd(argv: &[&str]) -> Action {
@@ -870,8 +961,6 @@ mod tests {
             "use brihgtness2",
             // The name of a theme on this machine.
             "use oblivoin",
-            // A missing or an extra letter is the model's to read.
-            "set brightnes to 40%",
             // A capital inside the request marks a name.
             "open Brihgtness",
         ] {
@@ -880,12 +969,63 @@ mod tests {
     }
 
     #[test]
+    fn one_wrong_letter_is_put_right() {
+        for (typed, text) in [
+            // One missing, one too many, one wrong.
+            ("set brightnes to 40%", "set brightness to 40%"),
+            ("blue lght filter off", "blue light filter off"),
+            ("super alt g oens gmail", "super alt g opens gmail"),
+            ("enaable the night light", "enable the night light"),
+            ("change the baclground", "change the background"),
+            // The first letter is seldom the slip.
+            ("put xwatch on my dock", "put xwatch on my dock"),
+            // A real word and a short form.
+            ("the muse", "the muse"),
+            ("remind me in 5 mins", "remind me in 5 mins"),
+            // The place of a name: only a missing letter is put right.
+            ("bind super+k to brrave", "bind super+k to brrave"),
+            ("pin brrave", "pin brrave"),
+        ] {
+            assert_eq!(read(typed).text, text);
+        }
+        for word in include_str!("real.txt").lines() {
+            assert!(!known_words().contains_key(word), "{word} is on both lists");
+        }
+    }
+
+    #[test]
+    fn a_program_on_this_machine_is_no_slip() {
+        let on = |name: &'static str| Request::read("set brightnes to 40%", &lists(), &move |word| word == name).text;
+        assert_eq!(on("brightnes"), "set brightnes to 40%");
+        assert_eq!(on("other"), "set brightness to 40%");
+    }
+
+    #[test]
+    fn a_greeting_is_no_part_of_the_request() {
+        for (typed, text) in [
+            ("hey makase, volume 30, brightness 50%, night light on", "volume 30, brightness 50%, night light on"),
+            ("Hey Makase turn it up", "turn it up"),
+            ("HEY MAKASE, MUTE", "mute"),
+            ("makase, mute", "mute"),
+            ("ok, mute", "mute"),
+            // The mail service, and requests that are nothing else.
+            ("hey on super+h", "hey on super+h"),
+            ("hey makase", "hey makase"),
+            ("hello", "hello"),
+        ] {
+            assert_eq!(read(typed).text, text);
+        }
+        let three = [cmd(&["restart", "wifi"]), cmd(&["system", "lock"]), cmd(&["toggle", "nightlight"])];
+        assert!(read("hey makase, restart wifi, lock, night light").settle(three.to_vec(), &[]).is_ok());
+    }
+
+    #[test]
     fn no_known_word_is_ever_changed_and_every_repair_is_a_known_one() {
         let words = known_words();
         assert!(words.len() > 2000, "{}", words.len());
         for word in words.keys() {
             assert!(word.len() >= 5 && word.bytes().all(|b| b.is_ascii_lowercase()), "{word}");
-            assert_eq!(repaired(word, &Lists::default()), *word);
+            assert_eq!(repaired(word, false, &Lists::default()), None);
         }
         // A swap at any place in a common word gives that word back, another
         // word that is known, or stays as it is.
@@ -894,8 +1034,14 @@ mod tests {
                 let mut slip = word.as_bytes().to_vec();
                 slip.swap(at, at + 1);
                 let slip = String::from_utf8(slip).unwrap();
-                let read = repaired(&slip, &Lists::default());
-                assert!(read == *word || read == slip, "{slip} became {read}, not {word}");
+                let read = repaired(&slip, false, &Lists::default());
+                assert!(read.is_none_or(|read| read == *word), "{slip} became {read:?}, not {word}");
+            }
+            // The same for a letter left out, wherever it was.
+            for at in 0..word.len() {
+                let slip = format!("{}{}", &word[..at], &word[at + 1..]);
+                let read = repaired(&slip, false, &Lists::default());
+                assert!(read.is_none_or(|read| read == *word || distance(read, &slip) <= 2), "{slip} became {read:?}, not {word}");
             }
         }
     }
@@ -1343,7 +1489,7 @@ mod tests {
                     themes: row.themes,
                     fonts: row.fonts,
                 };
-                let request = Request::read(&prompt::request(&row.request), &lists);
+                let request = Request::read(&prompt::request(&row.request), &lists, &|_| false);
                 let actions = crate::wire::parse(&row.answer).unwrap();
                 // `Hints::tidy` has tests of its own.
                 if actions.iter().any(|action| matches!(action, Action::Bind { .. })) {

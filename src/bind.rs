@@ -242,6 +242,17 @@ fn desktop_entry(text: &str) -> Option<(String, bool)> {
     exec.map(|program| (program, terminal))
 }
 
+/// Whether this machine has a program of this name: a command on the path, or
+/// a desktop entry with the name in its file name.
+pub fn is_here(name: &str, app_dirs: &[std::path::PathBuf]) -> bool {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path).any(|dir| dir.join(name).is_file())
+        || app_dirs.iter().filter_map(|dir| std::fs::read_dir(dir).ok()).flatten().flatten().any(|entry| {
+            let file = entry.file_name().to_string_lossy().to_lowercase();
+            file.strip_suffix(".desktop").is_some_and(|stem| stem.split(['.', '-', '_', ' ']).any(|part| part == name))
+        })
+}
+
 fn how_it_runs(name: &str, app_dirs: &[std::path::PathBuf]) -> Option<Runs> {
     let name = name.to_lowercase();
     let mut found = None;
@@ -767,6 +778,19 @@ pub fn find_conflict(listing: &str, keys: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_desktop_entry_shows_that_a_program_is_here() {
+        let dir = std::env::temp_dir().join(format!("makase-here-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in ["com.example.Wrike.desktop", "notes-bin.desktop", "readme.txt"] {
+            std::fs::write(dir.join(file), "").unwrap();
+        }
+        let here = |name: &str| is_here(name, std::slice::from_ref(&dir));
+        assert!(here("wrike") && here("notes") && here("sh"));
+        assert!(!here("readme") && !here("wrik") && !here("brightnes"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_desktop_entry_settles_window_or_terminal() {

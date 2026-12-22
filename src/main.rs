@@ -144,9 +144,9 @@ pub fn grammar_for(wire: u32, lists: &Lists) -> StaticGrammar {
 /// One request through the model and the planner. Returns the event that
 /// goes to the box. A plan is saved on the way, as the one on screen.
 fn answer(request: &str, model: &Model, lists: &Lists, grammar: &StaticGrammar, catalog: &Catalog, sys: &dyn System) -> Result<(serde_json::Value, model::Timing), String> {
-    let request = Request::read(request, lists);
-    let (reply, timing) = model.reply(lists, &grammar.for_request(&request.hints), &request.text)?;
     let dirs = Paths::from_env()?.app_dirs;
+    let request = Request::read(request, lists, &|name| bind::is_here(name, &dirs));
+    let (reply, timing) = model.reply(lists, &grammar.for_request(&request.hints), &request.text)?;
     let actions = request.settle(wire::parse_as(model.wire_version(), &reply, timing.ended != 0)?, &dirs)?;
     Ok((outcome(&actions, catalog, sys)?, timing))
 }
@@ -339,7 +339,7 @@ fn propose_json(action_json: &str, sys: &dyn System) -> Result<(), String> {
 fn grammar_for_this_machine(sys: &dyn System, wire: u32, request: &str) -> Result<(), String> {
     let paths = Paths::from_env()?;
     let read = lists::read(sys, &paths, &Sources::from_env(&paths))?;
-    let request = Request::read(&prompt::request(request), &read.lists);
+    let request = Request::read(&prompt::request(request), &read.lists, &|name| bind::is_here(name, &paths.app_dirs));
     print!("{}", grammar_for(wire, &read.lists).for_request(&request.hints));
     Ok(())
 }
@@ -528,7 +528,7 @@ fn eval(file: &str) -> Result<(), String> {
         let (reply, timing) = match fast::for_machine(&typed, &lists, &|_| true) {
             Some(actions) => (wire::render(&actions), model::Timing::default()),
             None => {
-                let request = Request::read(&typed, &lists);
+                let request = Request::read(&typed, &lists, &|_| false);
                 let grammar = StaticGrammar::of(model.wire_version(), &lists, &|_| true).for_request(&request.hints);
                 let (reply, timing) = model.reply(&lists, &grammar, &request.text)?;
                 let reply = match wire::parse_as(model.wire_version(), &reply, timing.ended != 0) {

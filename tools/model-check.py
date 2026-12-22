@@ -27,6 +27,9 @@ LIMITS = {
     "hand-written": (["testset.jsonl", "testset2.jsonl", "testset3.jsonl", "testset4.jsonl", "testset5.jsonl"], 15),
     "app names": (["names-a.jsonl", "names-b.jsonl", "names-c.jsonl", "names-d.jsonl"], 2),
     "reminders": (["reminders.jsonl"], 1),
+    # Hand-written requests with one letter missing, too many or wrong. 0.4.2
+    # got 71 of them wrong.
+    "typing slips": (["typos.jsonl"], 24),
 }
 # The x86-64 build of 0.3.1 got 5 of these wrong.
 QUICK = {"the first hand-written set": (["testset.jsonl"], 6)}

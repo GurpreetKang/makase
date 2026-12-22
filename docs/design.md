@@ -117,10 +117,11 @@ The action goes through the same planner and policy as a reply from the model. `
 
 ### What the binary reads itself
 
-The model was trained on requests in lower case with few typing slips, and it copies numbers better than it adds them up. `src/request.rs` does three things around it, and checks the reply for a few things the model gets wrong with confidence.
+The model was trained on requests in lower case with few typing slips, and it copies numbers better than it adds them up. `src/request.rs` does a few things around it, and checks the reply for a few things the model gets wrong with confidence.
 
 - A request in capitals, or With Every Word Capitalized, is read in lower case. A path or a web address keeps its case.
-- Two swapped letters are put back when that makes exactly one common word, so "the rihgt" is the right. It looks only at words of five letters and more. It leaves alone any word the training requests use, however rare, paths, addresses, key chords, and the names of installed themes and fonts. A missing or an extra letter is left to the model, because there one real name often becomes another. `train/words.py` writes the word list.
+- One typing slip in a word is put right when that makes exactly one common word: two swapped letters, a missing letter, one too many or a wrong one. "The rihgt" is the right and "brightnes" is brightness. It leaves alone any word the training requests use, however rare, paths, addresses, key chords, and the names of installed themes, fonts and programs. `src/real.txt` lists 8,128 words and program names that are one letter from a common word, such as muse, and those stay too. The program names come from Arch Linux and the AUR. An unknown word where a request names a program is most likely a name, so there only a missing letter or a swap is put right. The first letter of a word is not touched otherwise, because names are made that way. `train/words.py` and `train/slips.py` write the two lists.
+- "Hey makase," in front of a request is left out.
 - The time of a reminder comes from the request's own words: "an hour and 15 minutes", "1 hour thirty", "1,5 hours", "2h30m", "half an hour", "a couple of hours". A bare "in 5" is 5 minutes. It has to be whole minutes, from 1 to 1,440. When two times are there and the model's number is neither, Makase asks.
 - A key for a script or a path, such as `~/bin/backup.sh`, is refused, because Makase cannot bind one. The model used to pick an app instead.
 - A request that lists four or more short changes is refused with the limit, which is three. The model used to do the first three and say nothing.
@@ -131,7 +132,7 @@ What a reply copies out of the request, such as a reminder's message or the name
 
 The grammar lets the model write a number that is out of range, and the planner refuses it with the range. With only the allowed numbers on offer, "volume 250" came back as 25%. A value that is one of a few numbers, such as a scaling step, is refused with the list when the request names another number that no other part of the reply uses. The model stops at three digits, so "volume 1000" would still be 100%. The number is made whole again before the planner sees it.
 
-On 752 hand-written requests typed in capitals 0.4.2 missed 151 and this misses 3. On 474 of them with two letters swapped it was 94 and is 7. Typed as they were written, 0.4.2 missed 8 and this misses 3. The 0.4.2 numbers are from an x86-64 build and the new ones from an Apple CPU. The aarch64 Linux build misses 5 of the requests as written, where 0.4.2 missed 10 on the same machine.
+On 752 hand-written requests typed in capitals 0.4.2 missed 151 and this misses 3. On 474 of them with two letters swapped it was 94 and is 7. Typed as they were written, 0.4.2 missed 8 and this misses 3. The 0.4.2 numbers are from an x86-64 build and the new ones from an Apple CPU. Of 477 with a letter missing, too many or wrong, which are in `train/typos.jsonl`, 0.4.2 missed 71 and this misses 11, both on an Apple CPU. The aarch64 Linux build misses 5 of the requests as written, where 0.4.2 missed 10 on the same machine.
 
 ### Slash commands
 
@@ -430,7 +431,7 @@ The `llama` feature needs cmake and a C++ compiler. It expects llama.cpp at `ven
 
 `makase setup` puts the model at `~/.local/share/makase/makase.gguf`. `MAKASE_MODEL` points the binary at another file. `makase doctor` checks the result.
 
-`tools/build-release.sh` is the build every release uses. It fetches llama.cpp at the commit in `llama.commit` and refuses a binary that needs a glibc newer than 2.39. It builds for the machine it runs on, and the release workflow runs it on an x86-64 and an aarch64 runner. `tools/model-check.py <binary>` then fetches the model and scores the binary on every test set in `train/`. A build may miss 15 of the hand-written requests, 2 of the app names and 1 of the reminders. Two processor types add the same numbers in a different order, so one request the model is unsure about can come out differently.
+`tools/build-release.sh` is the build every release uses. It fetches llama.cpp at the commit in `llama.commit` and refuses a binary that needs a glibc newer than 2.39. It builds for the machine it runs on, and the release workflow runs it on an x86-64 and an aarch64 runner. `tools/model-check.py <binary>` then fetches the model and scores the binary on every test set in `train/`. A build may miss 15 of the hand-written requests, 2 of the app names, 1 of the reminders and 24 of the requests with a typing slip. Two processor types add the same numbers in a different order, so one request the model is unsure about can come out differently.
 
 | Variable | Meaning |
 |---|---|
@@ -501,8 +502,9 @@ src/lists.rs     the command, theme and font lists, kept between requests
 src/grammar.rs   the grammar the model decodes under
 src/settings.rs  the settings table: value shapes, ranges and where each one is stored
 src/routes.rs    the Omarchy menu entries Makase may open
-src/request.rs   capitals, swapped letters, the time of a reminder, and replies that do not fit the request
+src/request.rs   capitals, typing slips, the time of a reminder, and replies that do not fit the request
 src/words.txt    the words the typing repair knows
+src/real.txt     words and program names it must not take for a slip
 src/terminal.txt programs that need a terminal
 src/draft.rs     guesses at the reply, so the model has to run less often
 src/hints.rs     the words, web addresses and file names a reply may copy from the request
