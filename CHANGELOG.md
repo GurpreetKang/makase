@@ -42,10 +42,11 @@ The model file:
 
 Speed:
 
-- A busy machine no longer stalls a request. Held to four CPUs with another program on one of them, 0.4.2 did not finish four requests in 40 seconds. This took 33 ms for each, and 0.3 seconds with 16 programs on the four. Makase now looks at how many CPUs are free and uses no more threads than that. A step that still takes too long is stopped and done again on one thread.
+- A busy machine slows a request down far less. On an Omarchy 4.6.1 laptop, held to four CPUs with another program on one of them, four requests in a row took 0.4.2 between 1.3 and 8 seconds. They take 0.5 to 0.7 seconds now. How bad it was depends on the machine: on another one, 0.4.2 had not finished the four after 40 seconds. Makase now looks at how many CPUs are free and uses no more threads than that. A step that still takes too long is stopped and done again on one thread.
 - Makase guesses the reply from your words and lets the model check several words of the guess at once. The replies are the same with and without it in 2,620 test requests. On an Apple CPU with four threads a request went from 30 to 23 ms. On GitHub's x86-64 machine it went from 52 to 45 ms. The Linux build for ARM gains 5% at most on requests like these.
+- In everyday use on that laptop, with the two versions taking turns, a request in an open session went from 103 to 87 ms, and one from a terminal from 172 to 148 ms.
 
-No request in the test files that 0.4.2 got right is wrong now. The model is the one from 0.4.0, so an update downloads nothing. Nobody has typed into this version on a real desktop yet, on 4.5 or 4.6. New in the tests is one that types into the real text box with real key events.
+No request in the test files that 0.4.2 got right is wrong now. The model is the one from 0.4.0, so an update from 0.4 downloads nothing. The update ran on a real Omarchy 4.6.1 laptop, from 0.3.2 with `omarchy plugin update`. `makase doctor` passes there, and 13 test requests got the right plan or the right refusal. Nobody has typed into the text box of this version on a real desktop yet. New in the tests is one that types into the real text box with real key events.
 
 ## 0.4.2
 

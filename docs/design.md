@@ -21,7 +21,7 @@ A small model runs on your CPU, inside the `makase` binary. Your requests never 
 
 Early. The binary, the model and the training pipeline work and are tested. Version 0.2 ran end to end on one real Omarchy 4.5.0 laptop: install, download, plan, apply, undo and remove. The updates to 0.3.0, 0.3.1 and 0.3.2 ran on the same laptop. The aarch64 build runs on ARM Linux in CI and has not run on an ARM Omarchy desktop.
 
-0.4.0 to 0.4.3 went out without an update on that laptop, which was offline on the day of all four releases. A build of 0.4.0 ran there earlier from a folder beside the installed release. Nobody has typed into its text box on a real desktop yet.
+0.4.0 to 0.4.3 went out without an update on that laptop, which was offline on the day of all four releases. A build of 0.4.0 ran there earlier from a folder beside the installed release. It came back on the evening of the 0.4.3 release, by then on Omarchy 4.6.1, and went from 0.3.2 to 0.4.3 with `omarchy plugin update`. Setup downloaded the 0.4 model, `makase doctor` passed, and 13 test requests got the right plan or the right refusal. Nobody has typed into the 0.4 text box on a real desktop yet.
 
 0.4.2 is a first try at Omarchy A, the port to Apple tablets and phones. It has run against a stand-in for the port and on no device. See [Omarchy A](#omarchy-a).
 
@@ -457,6 +457,15 @@ Measured on a Linux machine with the x86-64 builds, both held to four CPUs with 
 | 8 | 227 ms | 323 ms | not done in 40 s |
 | 16 | 304 ms | 539 ms | not done in 40 s |
 
+0.4.2 does not always do that badly. On the test laptop, a Core i7-1185G7 with Omarchy 4.6.1, both released builds were held to four of its eight CPUs with one busy program. These are the times for four requests in a row, each `makase ask` a process of its own, in three runs of each. The laptop had other work, with a load average of 1 to 6.
+
+| | Run 1 | Run 2 | Run 3 |
+|---|---|---|---|
+| 0.4.2 | 8034 ms | 2886 ms | 1349 ms |
+| 0.4.3 | 506 ms | 698 ms | 654 ms |
+
+With nothing holding them back, the two took turns there over 144 requests each. The median in an open session went from 103 to 87 ms, and of a single `makase ask` from 172 to 148 ms.
+
 With 8 such programs stopped and started 119 times during 300 requests, the slowest request took 334 ms and every reply was the same as on a quiet machine. In 40 runs where 8 of them started while Makase was loading or reading the prompt, the slowest run took 0.54 seconds from start to end.
 
 llama.cpp can repack 4-bit weights into a layout for the CPU's widest vector unit as it loads a model. The repacked copy is private memory on top of the mapped file, and it is made again on every start. The 0.4 model is 4-bit throughout, so the copy is as large as the file. Release builds leave it out. The numbers below are for the 0.4 model and six requests, and `tools/bench.py` printed them.
@@ -631,10 +640,10 @@ Rust and Python share `tests/fixtures/prompt.json`, `wire.json`, `wire_v2.json` 
 
 ## Not checked yet
 
-Everything new in 0.4.3 has run in tests and on build machines, and on no desktop.
+0.4.3 is installed on the test laptop, and its plans were checked there. Nothing it planned has been applied on a desktop.
 
-1. The 0.4 text box with a person typing. `tools/check-plugin.py` reads the QML and `tools/update-rehearsal.sh` drives the session, and the box loaded on the laptop. Nobody has typed into it, watched a plan appear under the text or pressed Enter on one, because the laptop was locked during both trials and offline when 0.4.0 and 0.4.1 went out. Nobody has seen a slash command's listing in the box either. The longest, `/settings`, is 61 names in one wrapped paragraph.
-2. The update from 0.3.2 to 0.4.0 with `omarchy plugin update` on a real desktop, and the download of the 0.4 model by setup there. `tools/update-rehearsal.sh` replays that update on the build machine with both binaries and both models. The file is on Hugging Face, and so far only `tools/model-check.py` has fetched it from there, on the build machine and in CI.
+1. The 0.4 text box with a person typing. `tools/check-plugin.py` reads the QML and `tools/update-rehearsal.sh` drives the session, and the box loaded on the laptop. Nobody has typed into it, watched a plan appear under the text or pressed Enter on one, because the laptop was locked during every trial and offline when 0.4.0 and 0.4.1 went out. Nobody has seen a slash command's listing in the box either. The longest, `/settings`, is 61 names in one wrapped paragraph.
+2. The updates to 0.4.0, 0.4.1 and 0.4.2 on a real desktop. The one from 0.3.2 straight to 0.4.3 ran there, with the download of the 0.4 model.
 3. The aarch64 build on an ARM Omarchy desktop. CI covers the binary and the model on ARM Linux. The text box, the key and the settings code are the same on both processor types, and nobody has run them on ARM.
 4. 0.4.2 on Omarchy A. `tools/omarchy-a-rehearsal.sh` runs it against stand-ins written from the port's scripts. Nobody has run this release on a device, and the port has not released the commands it needs. The text box, the key and setup were written for Hyprland and are untried on labwc. `/settings` lists the Hyprland settings there too, though that desktop has none of them.
 5. A physical press of `SUPER + CTRL + M`. The test opened the box through the shell's own command, because a synthetic key press does not trigger Hyprland bindings. The binding line is in place and Hyprland lists it.
@@ -642,7 +651,7 @@ Everything new in 0.4.3 has run in tests and on build machines, and on no deskto
 7. The text box when the desktop changes between the plan and Enter. `tools/update-rehearsal.sh` checks that `apply` stops and returns the new plan. Nobody has looked at the box showing it on a real desktop.
 8. Every setting line, key remap, window action, menu entry and autostart line on a real Hyprland. Three were applied and undone on the laptop. The rest are written from the 0.56 and Omarchy 4.5 sources and tested against a fake.
 9. What `omarchy toggle bar on` does. It sets a flag named `bar-off`, so Makase only uses the plain toggle for now.
-10. Omarchy releases other than 4.5.0. The command list and the menu of 4.6 are in `tests/fixtures`, and the tests plan against both. Nothing has run on a 4.6 desktop. `makase doctor` lists any rule the installed release lacks, and Makase refuses those by name.
+10. Applying a change on Omarchy 4.6. The command list and the menu of 4.6 are in `tests/fixtures`, the tests plan against both, and `makase doctor` passes on a 4.6.1 laptop. The author of the fix for the renamed commands applied and undid a dock change on 4.6.0, with a build of that fix. `makase doctor` lists any rule the installed release lacks, and Makase refuses those by name.
 
 ## Not built yet
 

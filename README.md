@@ -119,7 +119,7 @@ cargo test          # no model needed
 
 ## Status
 
-Version 0.4.3. Early, and tested as far as one person can test it. Install, the model download, plans, apply, undo and remove all ran on a real Omarchy 4.5.0 laptop, and so did every update from 0.2.1 to 0.3.2. The updates to 0.4.0 and later have run only as a rehearsal on the build machine, and nobody has typed into the new text box on a real desktop yet.
+Version 0.4.3. Early, and tested as far as one person can test it. Install, the model download, plans, apply, undo and remove all ran on a real Omarchy 4.5.0 laptop, and so did every update from 0.2.1 to 0.3.2. The update from 0.3.2 to 0.4.3 ran there too, on Omarchy 4.6.1. The updates to 0.4.0, 0.4.1 and 0.4.2 have run only as a rehearsal on the build machine, and nobody has typed into the new text box on a real desktop yet.
 
 0.4.2 adds a first try at [Omarchy A](https://github.com/OrchardLinux/omarchy-a), the port of Omarchy to Apple tablets and phones, written by Tom Ballard. It has run against a stand-in for that port and never on a device. [The design notes](docs/design.md#omarchy-a) say what it needs from the port.
 
