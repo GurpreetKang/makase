@@ -23,14 +23,14 @@ Early. The binary, the model and the training pipeline work and are tested. Vers
 
 0.4.0 to 0.4.3 went out without an update on that laptop, which was offline on the day of all four releases. A build of 0.4.0 ran there earlier from a folder beside the installed release. It came back on the evening of the 0.4.3 release, by then on Omarchy 4.6.1, and went from 0.3.2 to 0.4.3 with `omarchy plugin update`. Setup downloaded the 0.4 model, `makase doctor` passed, and 13 test requests got the right plan or the right refusal. Nobody has typed into the 0.4 text box on a real desktop yet.
 
-0.4.4 has run on a build machine only, with stand-ins for the desktop commands.
+0.4.4 ran on that laptop before its release, from a folder beside the installed 0.4.3. See [what ran on 4.6.1](#checked-on-a-real-omarchy-461-laptop). The update to it has not run there.
 
 0.4.2 is a first try at Omarchy A, the port to Apple tablets and phones. It has run against a stand-in for the port and on no device. See [Omarchy A](#omarchy-a).
 
 | Part | State |
 |---|---|
 | Allowlist, argument checks, risk tiers | Done. 62 command rules, 214 menu entries and 61 settings. The first 38 rules are checked against the command list a real Omarchy 4.5.0 laptop printed |
-| Settings, key remaps, autostart | Written from Hyprland 0.56 and Omarchy 4.5 sources, unit tested against a fake `hyprctl`. The window gaps setting was applied and undone on a real laptop, the rest were not |
+| Settings, key remaps, autostart | Written from Hyprland 0.56 and Omarchy 4.5 sources, unit tested against a fake `hyprctl`. The window gaps, the border width and the corner radius were applied and undone on a real laptop, the rest were not |
 | Keybinding writer with conflict check and rollback | Done, unit tested against a fake `hyprctl` |
 | Undo journal | Done, unit tested |
 | Model inside the binary | Done. llama.cpp linked statically, CPU only, built for x86-64 with AVX2 and for aarch64 |
@@ -651,9 +651,21 @@ Rust and Python share `tests/fixtures/prompt.json`, `wire.json`, `wire_v2.json` 
 - With the 0.4 plugin files in place, `omarchy plugin validate` and `makase doctor` passed and the shell loaded the new QML folder without an error. The installed release went back afterwards. The laptop was locked for the whole trial, so nothing was typed into the box.
 - A request typed into the 0.3.2 text box with the session unlocked. The bar moved, and a typed "undo that" put it back. The processes seen were `bin/x86_64/makase ask` and `bin/x86_64/makase apply`, with no request text on the command line.
 
+## Checked on a real Omarchy 4.6.1 laptop
+
+The x86-64 build of 0.4.4 from CI, run by a script from a terminal. The laptop has 0.4.3 installed, and that stayed as it was.
+
+- Seventeen requests that were only planned. "Turn it off" asked what to turn off. "Shut down" planned a shutdown that needs a confirmation. "My computer is slow", "do not reboot", "close this window", "stop spotify from starting at login", "remove bluetooth from the bar" and "save this look as work" were refused with the reason. "Remind me at 20:15 to call mom", asked at 15:38, came out as 276 minutes.
+- "Mute my mic" muted the microphone in 70 ms. The same request again said it was muted already. Undo turned it back on.
+- "Mute" and "unmute" for the speakers, then two undos.
+- "Always show the dock" and "hide the dock", then two undos, which went back through `always` to `hidden`. "Turn off the dock" was planned as `off` and not applied.
+- "Gaps 12, border 3 and rounding 8" wrote four lines in 634 ms, and Hyprland reported all four values. After the undo `looknfeel.lua` was the same as before.
+- "Turn on the night light" with `hyprsunset` not running. 0.4.4 came back after 498 ms with `hyprsunset` left running, and undo turned the night light off. 0.4.3 had not come back after 15 seconds, when the script stopped it, though the night light was on.
+- `shell.json` was the same before and after the whole run.
+
 ## Not checked yet
 
-0.4.3 is installed on the test laptop, and its plans were checked there. Nothing it planned has been applied on a desktop. 0.4.4 is not installed there yet. Its mute and dock changes are written from the scripts of Omarchy 4.6.2 and tested against a fake, and the night light that held Makase up has not been seen on a desktop, before the fix or after.
+The update from 0.4.3 to 0.4.4 has not run on a desktop. The error note for a Hyprland config that was broken before, and `makase undo` right after an install, are tested against a fake only.
 
 1. The 0.4 text box with a person typing. `tools/check-plugin.py` reads the QML and `tools/update-rehearsal.sh` drives the session, and the box loaded on the laptop. Nobody has typed into it, watched a plan appear under the text or pressed Enter on one, because the laptop was locked during every trial and offline when 0.4.0 and 0.4.1 went out. Nobody has seen a slash command's listing in the box either. The longest, `/settings`, is 61 names in one wrapped paragraph.
 2. The updates to 0.4.0, 0.4.1 and 0.4.2 on a real desktop. The one from 0.3.2 straight to 0.4.3 ran there, with the download of the 0.4 model.
@@ -662,9 +674,9 @@ Rust and Python share `tests/fixtures/prompt.json`, `wire.json`, `wire_v2.json` 
 5. A physical press of `SUPER + CTRL + M`. The test opened the box through the shell's own command, because a synthetic key press does not trigger Hyprland bindings. The binding line is in place and Hyprland lists it.
 6. `install.sh`, the source build path, on a real desktop.
 7. The text box when the desktop changes between the plan and Enter. `tools/update-rehearsal.sh` checks that `apply` stops and returns the new plan. Nobody has looked at the box showing it on a real desktop.
-8. Every setting line, key remap, window action, menu entry and autostart line on a real Hyprland. Three were applied and undone on the laptop. The rest are written from the 0.56 and Omarchy 4.5 sources and tested against a fake.
+8. Every setting line, key remap, window action, menu entry and autostart line on a real Hyprland. Three were applied and undone on the laptop with 4.5, and the gaps, the border width and the corner radius with 4.6.1. The rest are written from the 0.56 and Omarchy 4.5 sources and tested against a fake.
 9. What `omarchy toggle bar on` does. It sets a flag named `bar-off`, so Makase only uses the plain toggle for now.
-10. Applying a change on Omarchy 4.6. The command list and the menu of 4.6 are in `tests/fixtures`, the tests plan against both, and `makase doctor` passes on a 4.6.1 laptop. The author of the fix for the renamed commands applied and undid a dock change on 4.6.0, with a build of that fix. `makase doctor` lists any rule the installed release lacks, and Makase refuses those by name.
+10. Most changes on Omarchy 4.6. The ones listed above for 4.6.1 were applied there. The command list and the menu of 4.6 are in `tests/fixtures`, the tests plan against both, and `makase doctor` passes on a 4.6.1 laptop. The author of the fix for the renamed commands applied and undid a dock change on 4.6.0, with a build of that fix. `makase doctor` lists any rule the installed release lacks, and Makase refuses those by name.
 
 ## Not built yet
 

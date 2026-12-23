@@ -18,11 +18,11 @@ What it does:
 
 - `makase undo` right after an install took away the key that opens Makase. It steps over that key now, for older installs too.
 - An error that was in your Hyprland config before no longer blocks every setting and keybinding. The change is made, and Makase tells you about the error, because it can keep the change from working. A new error still takes the change out.
-- A command that leaves a program running no longer holds Makase up until that program ends. The night light can do that. This was found by reading the code and is tested with a stand-in.
+- A command that leaves a program running no longer holds Makase up until that program ends. The night light does that when it was not running before. On an Omarchy 4.6.1 laptop 0.4.3 was still waiting after 15 seconds, when the test stopped it. 0.4.4 took half a second.
 - A line in the undo history that a crash damaged costs that line and not the whole history.
 - `XDG_CONFIG_HOME` and the like count as not set when they are empty.
 
-The words are checked after the model has replied, so nothing was trained again. Of the 752 written test requests this misses 3, the same as 0.4.3. The model is the one from 0.4.0, so an update from 0.4 downloads nothing. This version has not run on a real desktop yet, and nobody has typed into the text box of any 0.4 on one.
+The words are checked after the model has replied, so nothing was trained again. Of the 752 written test requests this misses 3, the same as 0.4.3. The model is the one from 0.4.0, so an update from 0.4 downloads nothing. On that laptop this version muted and unmuted the microphone and the speakers, kept the dock in view and hid it again, set gaps, border and rounding in one request, and turned on the night light. Undo put each of them back. That ran from a terminal, beside the installed 0.4.3. The update itself has not run on a real desktop yet, and nobody has typed into the text box of any 0.4 on one.
 
 ## 0.4.3
 
