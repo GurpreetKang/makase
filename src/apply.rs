@@ -14,6 +14,8 @@ use std::path::Path;
 pub struct Applied {
     pub summary: String,
     pub undoable: bool,
+    /// Something the user should know about a change that was made.
+    pub note: Option<String>,
 }
 
 fn omarchy(sys: &dyn System, argv: &[String]) -> Result<String, String> {
@@ -94,14 +96,41 @@ fn reload_hyprland(sys: &dyn System) {
     let _ = sys.run("hyprctl", &words(&["reload"]));
 }
 
-/// `None` when Hyprland accepted the config.
-fn config_errors(sys: &dyn System) -> Option<String> {
+/// What Hyprland has against its config, one line each. Empty when it
+/// accepted all of it.
+fn config_errors(sys: &dyn System) -> Result<Vec<String>, String> {
     match sys.run("hyprctl", &words(&["configerrors"])) {
-        Ok(out) if out.ok && out.stdout.trim().is_empty() => None,
-        Ok(out) if out.ok => Some(out.stdout.trim().to_string()),
-        // If the config cannot be checked, treat the edit as unsafe.
-        Ok(out) => Some(format!("hyprctl could not check the config: {}", out.stderr.trim())),
-        Err(e) => Some(format!("hyprctl could not run: {e}")),
+        Ok(out) if out.ok => Ok(out.stdout.lines().map(str::trim).filter(|line| !line.is_empty()).map(String::from).collect()),
+        Ok(out) => Err(format!("hyprctl could not check the config: {}", out.stderr.trim())),
+        Err(e) => Err(format!("hyprctl could not run: {e}")),
+    }
+}
+
+/// The lines of `after` that `before` does not have. Line numbers are not
+/// compared, because a new line in a file moves the ones below it.
+fn new_errors(before: &[String], after: &[String]) -> Vec<String> {
+    let bare = |line: &String| line.chars().filter(|c| !c.is_ascii_digit()).collect::<String>();
+    let mut known: Vec<String> = before.iter().map(bare).collect();
+    let fresh = |line: &&String| match known.iter().position(|old| *old == bare(line)) {
+        Some(at) => {
+            known.swap_remove(at);
+            false
+        }
+        None => true,
+    };
+    after.iter().filter(fresh).cloned().collect()
+}
+
+/// What a step changed, and what the user should know about it.
+#[derive(Debug, Default)]
+struct Landed {
+    undo: Vec<Undo>,
+    note: Option<String>,
+}
+
+impl From<Vec<Undo>> for Landed {
+    fn from(undo: Vec<Undo>) -> Self {
+        Landed { undo, note: None }
     }
 }
 
@@ -139,8 +168,10 @@ fn broke_the_file(path: &Path, before: &lua::Verdict, sys: &dyn System) -> Optio
 
 /// Writes lines into the user's Hyprland files, then asks Lua whether each
 /// file still loads and Hyprland whether it still likes its config. If not,
-/// every file goes back the way it was.
-fn edit_lines(edits: &[LineEdit], sys: &dyn System) -> Result<Vec<Undo>, String> {
+/// every file goes back the way it was. An error that was there before is not
+/// held against the change, but it can keep the change from working.
+fn edit_lines(edits: &[LineEdit], sys: &dyn System) -> Result<Landed, String> {
+    let known = config_errors(sys).unwrap_or_default();
     let mut originals: Vec<(&Path, String)> = Vec::new();
     let mut undo = Vec::new();
     // Says so when a file could not be put back. The user has to know.
@@ -183,12 +214,20 @@ fn edit_lines(edits: &[LineEdit], sys: &dyn System) -> Result<Vec<Undo>, String>
         });
     }
     reload_hyprland(sys);
-    if let Some(errors) = config_errors(sys) {
+    let errors = match config_errors(sys) {
+        Ok(errors) => new_errors(&known, &errors).join("\n"),
+        // If the config cannot be checked, treat the edit as unsafe.
+        Err(why) => why,
+    };
+    if !errors.is_empty() {
         let why = put_back(&originals, format!("Hyprland rejected the change, so it was taken back out: {errors}"));
         reload_hyprland(sys);
         return Err(why);
     }
-    Ok(undo)
+    let note = known
+        .first()
+        .map(|error| format!("Your Hyprland config already had an error in it, which can keep this from working: {}", error.chars().take(200).collect::<String>()));
+    Ok(Landed { undo, note })
 }
 
 /// Sets `keys` in a JSON file to `value`, or removes the key for `None`.
@@ -216,7 +255,7 @@ fn set_json(path: &Path, keys: &[String], value: Option<&serde_json::Value>) -> 
 
 /// A new line of Lua in one of the user's Hyprland files, tagged so undo
 /// can find it.
-fn add_line(path: std::path::PathBuf, lua: &str, tag: &str, sys: &dyn System) -> Result<Vec<Undo>, String> {
+fn add_line(path: std::path::PathBuf, lua: &str, tag: &str, sys: &dyn System) -> Result<Landed, String> {
     let marker = format!("-- makase:{tag}");
     edit_lines(
         &[LineEdit {
@@ -230,7 +269,7 @@ fn add_line(path: std::path::PathBuf, lua: &str, tag: &str, sys: &dyn System) ->
 
 /// Carries out one step. The undo records come back in the order the changes
 /// were made.
-fn run_step(step: &Step, tag: &str, sys: &dyn System, paths: &Paths) -> Result<Vec<Undo>, String> {
+fn run_step(step: &Step, tag: &str, sys: &dyn System, paths: &Paths) -> Result<Landed, String> {
     match &step.action {
         Action::Cmd { argv } => {
             let rule = policy::find(argv).ok_or("that command is no longer allowed")?;
@@ -240,7 +279,7 @@ fn run_step(step: &Step, tag: &str, sys: &dyn System, paths: &Paths) -> Result<V
             }
             let undo = revert_for(rule, argv, step.renamed, sys, paths);
             omarchy(sys, &step.runs)?;
-            Ok(vec![undo])
+            Ok(vec![undo].into())
         }
         Action::Bind { .. } | Action::Unbind { .. } => add_line(paths.bindings(), &step.detail, tag, sys),
         Action::Start { .. } => add_line(paths.hypr_dir.join("autostart.lua"), &step.detail, tag, sys),
@@ -250,7 +289,7 @@ fn run_step(step: &Step, tag: &str, sys: &dyn System, paths: &Paths) -> Result<V
                 Edit::Lines(edits) => edit_lines(&edits, sys),
                 Edit::Json { path, keys, value } => {
                     let old = set_json(&path, &keys, Some(&value))?;
-                    Ok(vec![Undo::Json { path, keys, value: old }])
+                    Ok(vec![Undo::Json { path, keys, value: old }].into())
                 }
                 Edit::Run { run, undo } => {
                     for (n, argv) in run.iter().enumerate() {
@@ -264,10 +303,10 @@ fn run_step(step: &Step, tag: &str, sys: &dyn System, paths: &Paths) -> Result<V
                         });
                     }
                     if undo.is_empty() {
-                        return Ok(vec![Undo::None]);
+                        return Ok(vec![Undo::None].into());
                     }
                     // Undo walks its list backwards, so store these reversed.
-                    Ok(undo.into_iter().rev().map(|argv| Undo::Run { argv }).collect())
+                    Ok(undo.into_iter().rev().map(|argv| Undo::Run { argv }).collect::<Vec<_>>().into())
                 }
             }
         }
@@ -319,10 +358,24 @@ fn reverse(step: &Undo, sys: &dyn System) -> Result<(), String> {
 }
 
 pub fn apply(plan: &Plan, sys: &dyn System, paths: &Paths) -> Result<Applied, String> {
+    carry_out(plan, false, sys, paths)
+}
+
+/// As `apply`, for the key that setup binds to open the box. `makase undo`
+/// steps over it.
+pub fn apply_setup_key(plan: &Plan, sys: &dyn System, paths: &Paths) -> Result<Applied, String> {
+    carry_out(plan, true, sys, paths)
+}
+
+fn carry_out(plan: &Plan, setup: bool, sys: &dyn System, paths: &Paths) -> Result<Applied, String> {
     let mut undo: Vec<Undo> = Vec::new();
+    let mut note = None;
     for (n, step) in plan.steps.iter().enumerate() {
         match run_step(step, &format!("{}.{n}", plan.id), sys, paths) {
-            Ok(more) => undo.extend(more),
+            Ok(landed) => {
+                undo.extend(landed.undo);
+                note = note.or(landed.note);
+            }
             // A plan lands whole or not at all.
             Err(why) if n == 0 => return Err(why),
             Err(why) => {
@@ -339,6 +392,7 @@ pub fn apply(plan: &Plan, sys: &dyn System, paths: &Paths) -> Result<Applied, St
         at: journal::now(),
         summary: plan.summary.clone(),
         undo,
+        setup,
     };
     if let Err(why) = journal::record_applied(paths, entry.clone()) {
         // A change nobody can undo later is taken back now. One that cannot
@@ -354,6 +408,7 @@ pub fn apply(plan: &Plan, sys: &dyn System, paths: &Paths) -> Result<Applied, St
     Ok(Applied {
         summary: plan.summary.clone(),
         undoable,
+        note,
     })
 }
 
@@ -567,6 +622,7 @@ mod tests {
         let paths = temp_paths();
         std::fs::write(paths.bindings(), "-- mine\n").unwrap();
         let plan = plan_for("b2", bind_action(), &sys);
+        sys.once("hyprctl configerrors", "\n\n");
         sys.reply("hyprctl configerrors", "bindings.lua:2: attempt to call a nil value\n");
 
         let err = apply(&plan, &sys, &paths).err().unwrap();
@@ -639,10 +695,53 @@ mod tests {
         let look = paths.hypr_dir.join("looknfeel.lua");
         std::fs::write(&look, "-- mine\n").unwrap();
         let plan = plan_45("d3", &[set("decoration.rounding", "8")], &sys, &paths);
+        sys.once("hyprctl configerrors", "\n\n");
         sys.reply("hyprctl configerrors", "looknfeel.lua:2: bad value\n");
         assert!(apply(&plan, &sys, &paths).err().unwrap().contains("taken back out"));
         assert_eq!(read(look), "-- mine\n");
         assert!(journal::last_change(&paths).is_none());
+    }
+
+    #[test]
+    fn an_error_that_was_in_the_config_before_does_not_block_a_change() {
+        let (sys, paths) = (FakeSystem::default(), temp_paths());
+        let look = paths.hypr_dir.join("looknfeel.lua");
+        std::fs::write(&look, "-- mine\n").unwrap();
+        let old = "monitors.lua:4: unknown option misc.old_thing\n";
+        sys.reply("hyprctl configerrors", old);
+        let done = apply(&plan_45("d4", &[set("decoration.rounding", "8")], &sys, &paths), &sys, &paths).unwrap();
+        assert!(done.undoable && read(look.clone()).contains("rounding = 8"));
+        assert!(done.note.unwrap().contains("misc.old_thing"));
+        undo(&sys, &paths).unwrap();
+        assert_eq!(read(look.clone()), "-- mine\n");
+
+        // A new one next to it still takes the change out.
+        sys.once("hyprctl configerrors", old);
+        sys.once("hyprctl configerrors", &format!("{old}looknfeel.lua:2: bad value\n"));
+        let why = apply(&plan_45("d5", &[set("decoration.rounding", "9")], &sys, &paths), &sys, &paths).err().unwrap();
+        assert!(why.contains("bad value") && !why.contains("old_thing"), "{why}");
+        assert_eq!(read(look), "-- mine\n");
+    }
+
+    #[test]
+    fn errors_are_compared_without_their_line_numbers() {
+        let lines = |text: &str| text.lines().map(String::from).collect::<Vec<_>>();
+        let before = lines("a.lua:4: bad value\nb.lua:9: no such key");
+        assert!(new_errors(&before, &lines("a.lua:5: bad value\nb.lua:9: no such key")).is_empty());
+        // The same mistake a second time is a new one.
+        assert_eq!(new_errors(&before, &lines("a.lua:4: bad value\na.lua:8: bad value")), ["a.lua:8: bad value"]);
+        assert!(new_errors(&before, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_checked_after_the_change_is_put_back() {
+        let (sys, paths) = (FakeSystem::default(), temp_paths());
+        let look = paths.hypr_dir.join("looknfeel.lua");
+        std::fs::write(&look, "-- mine\n").unwrap();
+        let plan = plan_45("d6", &[set("decoration.rounding", "8")], &sys, &paths);
+        sys.fail("hyprctl configerrors", "no answer");
+        assert!(apply(&plan, &sys, &paths).err().unwrap().contains("no answer"));
+        assert_eq!(read(look), "-- mine\n");
     }
 
     #[test]

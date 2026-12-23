@@ -47,7 +47,7 @@ pub struct Timing {
 
 /// Where `makase setup` puts the model: the user's data directory.
 pub fn user_model_path() -> Option<PathBuf> {
-    if let Some(data) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
+    if let Some(data) = crate::system::env("XDG_DATA_HOME").map(PathBuf::from) {
         return Some(data.join("makase/makase.gguf"));
     }
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share/makase/makase.gguf"))

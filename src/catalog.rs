@@ -53,7 +53,7 @@ impl Catalog {
     /// What `omarchy commands --all --json` prints on this machine, right now.
     pub fn ask(sys: &dyn System) -> Result<String, String> {
         // Omarchy A's `omarchy` sets the same default for `OMARCHY_PATH`.
-        let root = std::env::var_os("OMARCHY_PATH").map(PathBuf::from).unwrap_or_else(|| "/usr/share/omarchy".into());
+        let root = crate::system::env("OMARCHY_PATH").map(PathBuf::from).unwrap_or_else(|| "/usr/share/omarchy".into());
         Self::ask_in(sys, &[root.join("bin"), "/usr/bin".into()])
     }
 

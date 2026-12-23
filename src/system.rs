@@ -1,9 +1,12 @@
 //! Every process Makase starts goes through `System`, so tests can swap in a
 //! fake and nothing is ever handed to a shell.
 
+use std::ffi::OsString;
+use std::fs::File;
 use std::io;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, Default)]
 pub struct Output {
@@ -21,13 +24,65 @@ pub struct RealSystem;
 
 impl System for RealSystem {
     fn run(&self, program: &str, args: &[String]) -> io::Result<Output> {
-        let out = Command::new(program).args(args).output()?;
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        let mut command = Command::new(program);
+        command.args(args);
+        let (Ok(said), Ok(warned)) = (scratch_file(), scratch_file()) else {
+            // With no room for a file, the output comes over a pipe.
+            let out = command.output()?;
+            return Ok(Output {
+                ok: out.status.success(),
+                stdout: text(&out.stdout),
+                stderr: text(&out.stderr),
+            });
+        };
+        // Some commands leave a program running, as the night light does. A
+        // pipe stays open until that program ends too, so Makase would wait
+        // for it. The output goes to files instead, and only the command
+        // itself is waited for.
+        let status = command.stdin(Stdio::null()).stdout(said.try_clone()?).stderr(warned.try_clone()?).status()?;
         Ok(Output {
-            ok: out.status.success(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            ok: status.success(),
+            stdout: text(&whole(&said)?),
+            stderr: text(&whole(&warned)?),
         })
     }
+}
+
+/// A file with no name, for the user alone. It is gone once nobody has it open.
+fn scratch_file() -> io::Result<File> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let name = format!("makase-{}-{}-{nanos:x}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+    let path = std::env::temp_dir().join(name);
+    // `create_new` refuses a file or link that is already there.
+    let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path)?;
+    std::fs::remove_file(&path)?;
+    Ok(file)
+}
+
+/// Everything in `file`. A program that still writes to it shares its place
+/// in the file, so that place is left alone.
+fn whole(file: &File) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0; usize::try_from(file.metadata()?.len()).unwrap_or(0)];
+    let mut read = 0;
+    while read < bytes.len() {
+        match file.read_at(&mut bytes[read..], read as u64) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    bytes.truncate(read);
+    Ok(bytes)
+}
+
+/// A variable of the environment. The XDG rules say that an empty one counts
+/// as not set, and Omarchy treats its own the same way.
+pub fn env(name: &str) -> Option<OsString> {
+    std::env::var_os(name).filter(|value| !value.is_empty())
 }
 
 /// Where Makase keeps its state and where the user's own config lives.
@@ -50,18 +105,15 @@ pub struct Paths {
 
 impl Paths {
     pub fn from_env() -> Result<Self, String> {
-        let home = std::env::var_os("HOME").map(PathBuf::from).ok_or("HOME is not set")?;
-        let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/state"));
-        let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
-        let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share"));
-        let shared = std::env::var("XDG_DATA_DIRS")
-            .ok()
-            .filter(|dirs| !dirs.is_empty())
-            .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+        let home = env("HOME").map(PathBuf::from).ok_or("HOME is not set")?;
+        let state = env("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/state"));
+        let config = env("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
+        let data = env("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share"));
+        let shared = env("XDG_DATA_DIRS").and_then(|dirs| dirs.into_string().ok()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
         let mut app_dirs = vec![data.join("applications"), data.join("flatpak/exports/share/applications")];
         app_dirs.extend(shared.split(':').filter(|dir| !dir.is_empty()).map(|dir| PathBuf::from(dir).join("applications")));
         app_dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
-        let omarchy = std::env::var_os("OMARCHY_PATH").map(PathBuf::from).unwrap_or_else(|| "/usr/share/omarchy".into());
+        let omarchy = env("OMARCHY_PATH").map(PathBuf::from).unwrap_or_else(|| "/usr/share/omarchy".into());
         let menus = [omarchy, home.join(".local/share/omarchy")].map(|root| root.join("default/omarchy/omarchy-menu.jsonc"));
         Ok(Paths {
             app_dirs,
@@ -158,6 +210,7 @@ pub mod fake {
     pub struct FakeSystem {
         pub calls: RefCell<Vec<String>>,
         replies: RefCell<Vec<(String, Output)>>,
+        once: RefCell<Vec<(String, Output)>>,
         missing: RefCell<Vec<String>>,
     }
 
@@ -171,6 +224,13 @@ pub mod fake {
                     stderr: String::new(),
                 },
             ));
+            self
+        }
+
+        /// The answer to the next `line` only. After it `reply` counts again.
+        pub fn once(&self, line: &str, stdout: &str) -> &Self {
+            let stdout = stdout.to_string();
+            self.once.borrow_mut().push((line.to_string(), Output { ok: true, stdout, ..Default::default() }));
             self
         }
 
@@ -208,6 +268,10 @@ pub mod fake {
                 line.push_str(a);
             }
             self.calls.borrow_mut().push(line.clone());
+            let next = self.once.borrow().iter().position(|(l, _)| *l == line);
+            if let Some(at) = next {
+                return Ok(self.once.borrow_mut().remove(at).1);
+            }
             let replies = self.replies.borrow();
             // Later replies win, so a test can override an earlier default.
             Ok(replies
@@ -240,5 +304,52 @@ pub mod fake {
             std::fs::create_dir_all(dir).unwrap();
         }
         paths
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sh(script: &str) -> Output {
+        RealSystem.run("sh", &words(&["-c", script])).unwrap()
+    }
+
+    #[test]
+    fn a_command_gives_its_output_and_how_it_ended() {
+        let out = sh("echo said; echo warned >&2");
+        assert_eq!((out.ok, out.stdout.as_str(), out.stderr.as_str()), (true, "said\n", "warned\n"));
+        assert!(!sh("exit 3").ok);
+        assert_eq!(sh("i=0; while [ $i -lt 20000 ]; do echo 0123456789; i=$((i+1)); done").stdout.len(), 220_000);
+        // Nothing to read, so a command that asks does not wait for an answer.
+        assert_eq!(sh("cat; echo done").stdout, "done\n");
+        assert_eq!(RealSystem.run("makase-has-no-such-program", &[]).unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_program_the_command_leaves_running_is_not_waited_for() {
+        let started = std::time::Instant::now();
+        let mark = std::env::temp_dir().join(format!("makase-left-running-{}", std::process::id()));
+        let _ = std::fs::remove_file(&mark);
+        let out = sh(&format!("(sleep 2; echo still here; echo alive > '{}') & echo ready", mark.display()));
+        assert_eq!((out.ok, out.stdout.as_str()), (true, "ready\n"));
+        assert!(started.elapsed().as_millis() < 1500, "{:?}", started.elapsed());
+        // It can go on writing, so it is not stopped by a closed pipe.
+        let alive = || std::fs::read_to_string(&mark).is_ok_and(|text| text == "alive\n");
+        while !alive() && started.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(alive());
+        let _ = std::fs::remove_file(&mark);
+    }
+
+    #[test]
+    fn an_empty_variable_counts_as_not_set() {
+        // Names of its own, because the tests share one environment.
+        std::env::set_var("MAKASE_TEST_EMPTY", "");
+        std::env::set_var("MAKASE_TEST_FULL", "/x");
+        assert_eq!(env("MAKASE_TEST_EMPTY"), None);
+        assert_eq!(env("MAKASE_TEST_FULL"), Some("/x".into()));
+        assert_eq!(env("MAKASE_TEST_NOT_THERE"), None);
     }
 }

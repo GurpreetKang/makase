@@ -38,11 +38,11 @@ impl Sources {
         // `omarchy theme list` reads the user's themes and the ones under
         // OMARCHY_PATH. The other places are where that has pointed so far.
         let mut themes = vec![paths.omarchy_dir.join("themes")];
-        themes.extend(std::env::var_os("OMARCHY_PATH").map(|root| PathBuf::from(root).join("themes")));
+        themes.extend(crate::system::env("OMARCHY_PATH").map(|root| PathBuf::from(root).join("themes")));
         themes.extend(bin.as_deref().and_then(Path::parent).map(|root| root.join("themes")));
         themes.push(PathBuf::from("/usr/share/omarchy/themes"));
         themes.push(paths.home.join(".local/share/omarchy/themes"));
-        let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| paths.home.join(".local/share"));
+        let data = crate::system::env("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| paths.home.join(".local/share"));
         let fonts = vec![
             data.join("fonts"),
             paths.home.join(".fonts"),

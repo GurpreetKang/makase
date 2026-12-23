@@ -900,7 +900,7 @@ fn theme_color_in(text: &str, key: &str) -> Option<String> {
 /// theme in use came with.
 fn theme_own_colors(paths: &Paths) -> Option<String> {
     let name = std::fs::read_to_string(paths.omarchy_state.join("current/theme.name")).ok()?;
-    let root = std::env::var_os("OMARCHY_PATH").map(PathBuf::from).unwrap_or_else(|| "/usr/share/omarchy".into());
+    let root = crate::system::env("OMARCHY_PATH").map(PathBuf::from).unwrap_or_else(|| "/usr/share/omarchy".into());
     std::fs::read_to_string(root.join("themes").join(name.trim()).join("colors.toml")).ok()
 }
 

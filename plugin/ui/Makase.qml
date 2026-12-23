@@ -337,7 +337,7 @@ Item {
       root.hint = (event.changed ? strings.t("hint.changed") + " " : "") + strings.t(root.risky ? "hint.confirm" : "hint.apply")
     } else if (event.event === "applied") {
       input.text = ""
-      root.note(strings.t(event.undoable ? "applied" : "applied.noUndo"), false)
+      root.note(strings.t(event.undoable ? "applied" : "applied.noUndo") + (event.note ? " " + String(event.note) : ""), false)
     } else if (event.event === "undone") {
       input.text = ""
       root.note(strings.t("undone").arg(String(event.summary || "")), false)

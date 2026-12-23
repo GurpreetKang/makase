@@ -701,7 +701,7 @@ fn key_step(opts: &Options, keys: &str, sys: &dyn System, paths: &Paths) -> Resu
         // Bound to Makase already, by hand or by an older setup.
         None if plan.replaces.is_some() => {}
         None => {
-            apply::apply(&plan, sys, paths)?;
+            apply::apply_setup_key(&plan, sys, paths)?;
         }
     }
     say(opts, json!({ "event": "key", "keys": keys, "bound": true }), &format!("Key: {keys} opens Makase"));
@@ -1432,6 +1432,10 @@ mod tests {
         let line = format!("o.bind(\"SUPER + CTRL + M\", \"Makase\", {{ panel = \"{SELF_PANEL}\" }}) -- makase:");
         assert_eq!(text.matches(&line).count(), 1, "{text}");
 
+        // `makase undo` right after an install does not take the key away.
+        assert_eq!(apply::undo(&sys, &paths).unwrap_err(), "there is nothing to undo");
+        assert_eq!(std::fs::read_to_string(paths.bindings()).unwrap(), text);
+
         // A second run changes nothing.
         assert_eq!(key_step(&quiet(), "SUPER + CTRL + M", &sys, &paths).unwrap(), None);
         assert_eq!(std::fs::read_to_string(paths.bindings()).unwrap(), text);
@@ -1446,6 +1450,9 @@ mod tests {
         let taken = std::fs::read_to_string(paths.bindings()).unwrap();
         let line = format!("hl.unbind(\"SUPER + B\") o.bind(\"SUPER + B\", \"Makase\", {{ panel = \"{SELF_PANEL}\" }}) -- makase:");
         assert!(taken.contains(&line), "{taken}");
+        // The line setup prints says that undo gives this one back.
+        apply::undo(&sys, &paths).unwrap();
+        assert_eq!(std::fs::read_to_string(paths.bindings()).unwrap(), text);
         std::fs::write(paths.bindings(), &text).unwrap();
 
         // Asking for another key by name moves the box to it.

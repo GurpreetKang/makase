@@ -34,6 +34,10 @@ pub struct Entry {
     /// One per thing changed, in the order the changes were made. Undoing
     /// walks it backwards.
     pub undo: Vec<Undo>,
+    /// Setup bound the key that opens the box. The user did not ask for this
+    /// in the box, and undoing it would lock them out, so undo steps over it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub setup: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -89,11 +93,11 @@ pub fn record_part_undone(paths: &Paths, id: &str, left: usize) -> Result<(), St
 /// The most recent change that has not been undone yet, with what is left of
 /// it when an undo stopped halfway.
 pub fn last_change(paths: &Paths) -> Option<Entry> {
-    let text = std::fs::read_to_string(paths.journal()).ok()?;
+    let text = std::fs::read(paths.journal()).ok()?;
     let mut applied: Vec<Entry> = Vec::new();
-    for line in text.lines() {
-        // A torn last line from a crash is skipped, not fatal.
-        match serde_json::from_str::<Record>(line) {
+    for line in lines(&text) {
+        // A torn or damaged line from a crash is skipped, not fatal.
+        match serde_json::from_slice::<Record>(line) {
             Ok(Record::Applied(e)) => applied.push(e),
             Ok(Record::Undone { id }) => applied.retain(|e| e.id != id),
             Ok(Record::PartUndone { id, left }) => {
@@ -104,12 +108,43 @@ pub fn last_change(paths: &Paths) -> Option<Entry> {
             Err(_) => {}
         }
     }
+    applied.retain(|e| !e.setup);
     applied.pop()
+}
+
+/// The lines of a journal as bytes. After a crash a line can hold some that
+/// are not text, and those must not take the other lines with them.
+fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    text.split(|byte| *byte == b'\n').filter(|line| !line.is_empty())
+}
+
+/// Marks the change that bound the key at setup, in a journal from before
+/// 0.4.4. It is the first one with the summary of that binding. When its line
+/// took the key from something else the user asked for it with `--replace`,
+/// so it is left for undo to give back. True when a record was marked.
+fn mark_setup_key(records: &mut [serde_json::Value], paths: &Paths) -> bool {
+    let Ok(keys) = std::fs::read_to_string(paths.state_dir.join("setup-key")) else {
+        return false;
+    };
+    let summary = format!("Bind {} to Makase", keys.trim());
+    if records.iter().any(|record| record["setup"] == true) {
+        return false;
+    }
+    let Some(record) = records.iter_mut().find(|record| record["record"] == "applied" && record["summary"] == summary) else {
+        return false;
+    };
+    let marker = record["undo"][0]["marker"].as_str().unwrap_or("?");
+    let took_over = std::fs::read_to_string(paths.bindings()).is_ok_and(|text| text.lines().any(|line| line.trim_end().ends_with(marker) && line.contains("hl.unbind(")));
+    if took_over {
+        return false;
+    }
+    record["setup"] = true.into();
+    true
 }
 
 /// Brings a journal from an older release up to today's rules: the requests
 /// those releases stored are taken out, and the files are closed to everyone
-/// but the user. Setup runs this, so it happens once after an update.
+/// but the user. The key setup bound is marked as such. Setup runs this, so it happens once after an update.
 pub fn tighten(paths: &Paths) {
     if !paths.state_dir.is_dir() {
         return;
@@ -120,21 +155,17 @@ pub fn tighten(paths: &Paths) {
         let _ = private_dir(&pending);
     }
     let journal = paths.journal();
-    let Ok(text) = std::fs::read_to_string(&journal) else {
+    let Ok(text) = std::fs::read(&journal) else {
         return;
     };
+    // A torn or damaged line is dropped if the file is written again. Nothing
+    // can read it, and it may hold part of a request.
+    let mut records: Vec<serde_json::Value> = lines(&text).filter_map(|line| serde_json::from_slice(line).ok()).collect();
     let mut changed = false;
-    let mut lines = Vec::new();
-    for line in text.lines() {
-        match serde_json::from_str::<serde_json::Value>(line) {
-            Ok(mut value) => {
-                changed |= value.as_object_mut().and_then(|record| record.remove("request")).is_some();
-                lines.push(value.to_string());
-            }
-            // A torn line stays as it is. Reading skips it.
-            Err(_) => lines.push(line.to_string()),
-        }
+    for record in &mut records {
+        changed |= record.as_object_mut().and_then(|record| record.remove("request")).is_some();
     }
+    changed |= mark_setup_key(&mut records, paths);
     let rewrite = || -> std::io::Result<()> {
         if !changed {
             // Opening it is enough to close its permissions.
@@ -142,8 +173,8 @@ pub fn tighten(paths: &Paths) {
         }
         let fresh = paths.state_dir.join("journal.jsonl.new");
         let mut file = open_private(&fresh, false)?;
-        for line in &lines {
-            writeln!(file, "{line}")?;
+        for record in &records {
+            writeln!(file, "{record}")?;
         }
         std::fs::rename(&fresh, &journal)
     };
@@ -167,7 +198,66 @@ mod tests {
             undo: vec![Undo::Run {
                 argv: vec!["toggle".into(), "nightlight".into()],
             }],
+            setup: false,
         }
+    }
+
+    #[test]
+    fn a_damaged_line_costs_that_line_alone() {
+        let paths = temp_paths();
+        record_applied(&paths, entry("a")).unwrap();
+        // What a crash of the machine can leave: bytes that are not text.
+        let mut file = std::fs::OpenOptions::new().append(true).open(paths.journal()).unwrap();
+        file.write_all(b"\0\0\xff\xfe\n").unwrap();
+        assert_eq!(last_change(&paths).unwrap().id, "a");
+        record_applied(&paths, entry("b")).unwrap();
+        assert_eq!(last_change(&paths).unwrap().id, "b");
+        tighten(&paths);
+        assert_eq!(last_change(&paths).unwrap().id, "b");
+        record_undone(&paths, "b").unwrap();
+        assert_eq!(last_change(&paths).unwrap().id, "a");
+    }
+
+    #[test]
+    fn undo_steps_over_the_key_setup_bound() {
+        let paths = temp_paths();
+        record_applied(&paths, Entry { setup: true, ..entry("key") }).unwrap();
+        assert!(last_change(&paths).is_none());
+        record_applied(&paths, entry("a")).unwrap();
+        record_applied(&paths, Entry { setup: true, ..entry("moved") }).unwrap();
+        assert_eq!(last_change(&paths).unwrap().id, "a");
+    }
+
+    #[test]
+    fn a_key_bound_by_an_older_setup_is_found_and_marked() {
+        let key = |id: &str, marker: &str| Entry {
+            summary: "Bind SUPER + CTRL + M to Makase".into(),
+            undo: vec![Undo::Line {
+                path: "bindings.lua".into(),
+                marker: marker.into(),
+                line: None,
+            }],
+            ..entry(id)
+        };
+        let paths = temp_paths();
+        std::fs::write(paths.state_dir.join("setup-key"), "SUPER + CTRL + M\n").unwrap();
+        std::fs::write(paths.bindings(), "o.bind(\"SUPER + CTRL + M\", \"Makase\", {}) -- makase:1.0\n").unwrap();
+        record_applied(&paths, key("1", "-- makase:1.0")).unwrap();
+        assert_eq!(last_change(&paths).unwrap().id, "1", "this is the bug in 0.4.3");
+        tighten(&paths);
+        assert!(last_change(&paths).is_none());
+        // The same key bound again by the user is theirs to undo.
+        record_applied(&paths, key("2", "-- makase:2.0")).unwrap();
+        tighten(&paths);
+        assert_eq!(last_change(&paths).unwrap().id, "2");
+
+        // A key taken from something else can be given back.
+        let paths = temp_paths();
+        std::fs::write(paths.state_dir.join("setup-key"), "SUPER + CTRL + M\n").unwrap();
+        std::fs::write(paths.bindings(), "hl.unbind(\"SUPER + CTRL + M\") o.bind(\"SUPER + CTRL + M\", \"Makase\", {}) -- makase:1.0\n").unwrap();
+        record_applied(&paths, key("1", "-- makase:1.0")).unwrap();
+        tighten(&paths);
+        assert_eq!(last_change(&paths).unwrap().id, "1");
     }
 
     #[test]
