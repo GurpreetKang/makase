@@ -239,6 +239,18 @@ class BoxTest(unittest.TestCase):
         QTest.qWait(PAUSE)
         self.assertEqual(self.box.asked[-1]["text"], "lockkkkk")
 
+    def test_a_note_about_a_finished_change_is_shown(self):
+        self.previewed("apply")
+        self.box.enter()
+        self.box.finish({"event": "applied", "summary": "Lock", "undoable": True, "note": None})
+        done = self.box.root.property("headline")
+        self.assertTrue(done and "null" not in done, done)
+        self.setUp()
+        self.previewed("apply")
+        self.box.enter()
+        self.box.finish({"event": "applied", "summary": "Lock", "undoable": True, "note": "An old error is in the way."})
+        self.assertEqual(self.box.root.property("headline"), done + " An old error is in the way.")
+
     def test_a_refusal_is_shown_and_nothing_is_applied(self):
         self.box.type("volume 250")
         self.box.enter()

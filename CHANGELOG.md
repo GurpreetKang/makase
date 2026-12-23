@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.4.4
+
+Makase no longer does the opposite of what you asked, or something you never asked for.
+
+What it plans:
+
+- A shutdown, a restart, a logout and closing every window have to be asked for in the request. "Turn it off" planned a shutdown, "my computer is slow" a restart and "close this window" wanted to close them all. Now Makase asks what to turn off, or says what it cannot do. "Do not reboot" plans nothing.
+- "Mute the microphone" mutes it. It ran a switch that also unmuted a microphone that was muted. The same goes for unmute and for the speakers. Makase looks at how it is now, and says so when it is that way already.
+- On Omarchy 4.6 "always show the dock" keeps the dock in view and "turn off the dock" turns it off. Both picked the mode that hides the dock when a window opens. Undo puts back any of the four modes.
+- "Stop Spotify from starting at login" used to add a line that starts it. Makase cannot take that line out yet, and now it says so and names the file.
+- "Remove Bluetooth from the bar" turned Bluetooth off, and "save this look as work" switched the theme. Both are refused with the reason.
+- All of "gaps 12, border 3 and rounding 8" is done. One gap for both sides is two settings and a reply holds three, so the border was dropped without a word. With "border 3, rounding 8 and gaps 12" only the inner gaps changed. Opacity had the same fault. A request like these runs the model once for each part.
+- A reminder can have a time of day: "at 20:15", "at 5pm", "tonight at 8", "tomorrow at 9". The plan shows how long that is from now. A day of the week and anything more than 24 hours away still do not work.
+
+What it does:
+
+- `makase undo` right after an install took away the key that opens Makase. It steps over that key now, for older installs too.
+- An error that was in your Hyprland config before no longer blocks every setting and keybinding. The change is made, and Makase tells you about the error, because it can keep the change from working. A new error still takes the change out.
+- A command that leaves a program running no longer holds Makase up until that program ends. The night light can do that. This was found by reading the code and is tested with a stand-in.
+- A line in the undo history that a crash damaged costs that line and not the whole history.
+- `XDG_CONFIG_HOME` and the like count as not set when they are empty.
+
+The words are checked after the model has replied, so nothing was trained again. Of the 752 written test requests this misses 3, the same as 0.4.3. The model is the one from 0.4.0, so an update from 0.4 downloads nothing. This version has not run on a real desktop yet, and nobody has typed into the text box of any 0.4 on one.
+
 ## 0.4.3
 
 Fixes for what went wrong when people used it: Omarchy 4.6, requests in capitals, reminder times, a held Enter and a busy machine.

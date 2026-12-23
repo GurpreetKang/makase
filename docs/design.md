@@ -23,6 +23,8 @@ Early. The binary, the model and the training pipeline work and are tested. Vers
 
 0.4.0 to 0.4.3 went out without an update on that laptop, which was offline on the day of all four releases. A build of 0.4.0 ran there earlier from a folder beside the installed release. It came back on the evening of the 0.4.3 release, by then on Omarchy 4.6.1, and went from 0.3.2 to 0.4.3 with `omarchy plugin update`. Setup downloaded the 0.4 model, `makase doctor` passed, and 13 test requests got the right plan or the right refusal. Nobody has typed into the 0.4 text box on a real desktop yet.
 
+0.4.4 has run on a build machine only, with stand-ins for the desktop commands.
+
 0.4.2 is a first try at Omarchy A, the port to Apple tablets and phones. It has run against a stand-in for the port and on no device. See [Omarchy A](#omarchy-a).
 
 | Part | State |
@@ -46,7 +48,7 @@ makase ask "move the bar to the bottom"
 {"event":"proposal","id":"18a3f0c2","tier":"apply","summary":"Move the bar to the bottom","detail":"omarchy bar position bottom","replaces":null,"changed":false}
 
 makase apply 18a3f0c2
-{"event":"applied","summary":"Move the bar to the bottom","undoable":true}
+{"event":"applied","summary":"Move the bar to the bottom","undoable":true,"note":null}
 
 makase undo
 {"event":"undone","summary":"Move the bar to the bottom"}
@@ -127,6 +129,14 @@ The model was trained on requests in lower case with few typing slips, and it co
 - A request that lists four or more short changes is refused with the limit, which is three. The model used to do the first three and say nothing.
 - A web app the request does not name is not opened. If the model answers "super+k for zathura" with a known site, the key gets the program the request names.
 - A program that runs in a terminal gets one. `src/terminal.txt` lists about 75 of them, with the command where it is not the name, such as `spf` for superfile. A desktop entry on the machine still has the last word.
+
+0.4.4 added checks on what the reply does, because the model always writes the nearest thing it knows.
+
+- A shutdown, a restart, a logout and closing every window need words for them in the request, and no "do not" in front. `src/guard.rs` has the words. It refuses a program at login when the request says to stop one, anything but a bar or clock setting for "take X off the bar", and any change for "save this look as". "Turn it off" and "turn it on" are a question whatever the reply was. A keybinding is not checked, because making one does nothing yet.
+- `src/fit.rs` reads which way a mute goes from the request's words. The plan keeps that wish, `audio input muted on`, and not the switch Omarchy has. The planner asks `wpctl` or `pactl` how it is now and runs the switch only when it is the other way. `apply` plans again, so a microphone muted by hand between the plan and Enter stays muted. When neither program answers, the plan says it may go either way and takes a second Enter.
+- The same file turns the model's one dock switch into the four modes of Omarchy 4.6. They are in `policy::LATER`, a table of rules the model and the training data know nothing of. On 4.5 "turn off the dock" is refused, because that release cannot.
+- A request with three parts whose reply has three settings, one of them half of a pair such as the inner and outer gaps, runs the model again for each part. Everything in the first reply has to be in the parts' replies too, or nothing is planned. A pair with the same value counts as one of the three changes.
+- `src/clock.rs` writes a time of day in a reminder as "in 134 minutes" before the model reads the request. An hour without am or pm is the next one on the clock, and with "tomorrow" 7 to 11 is the morning. The test files are scored without this step.
 
 What a reply copies out of the request, such as a reminder's message or the name of a picture, is copied from what was typed and not from the version the model read.
 
@@ -324,7 +334,7 @@ A release goes out in this order, so that no step points at something that is no
 - **No shell.** Commands run as argument lists. Flags are refused.
 - **The risk tier comes from the rule**, never from the model. Changing a default app, logging out, shutting down and turning off Bluetooth or the touchpad always ask first.
 - **The request is data.** Makase tokenizes it without special tokens, so typed text cannot open or close a chat turn.
-- **Keybindings and settings are rendered by the binary.** There is no raw command target and no raw Lua. A setting is one tagged line in `input.lua` or `looknfeel.lua` with a value the table's range accepts. After writing a line, Makase runs `hyprctl reload` and `hyprctl configerrors`, and removes the line if Hyprland reports anything.
+- **Keybindings and settings are rendered by the binary.** There is no raw command target and no raw Lua. A setting is one tagged line in `input.lua` or `looknfeel.lua` with a value the table's range accepts. After writing a line, Makase runs `hyprctl reload` and `hyprctl configerrors`, and removes the line if Hyprland reports an error it did not report before. An older error stays the user's to fix, and the box mentions it once the change is made.
 - **The menu is an allowlist too.** Each of the 214 routes is listed in `src/routes.rs`. 167 of them ask first, including every install, removal, update and reset.
 - **Undo reads the old value first.** If the old value can't be read or fails the same checks as a new value, the change is recorded as having no automatic undo.
 - **A saved plan is not trusted.** `apply` runs every check again, and applies nothing if the plan no longer reads the way the user saw it.
@@ -526,6 +536,9 @@ src/draft.rs     guesses at the reply, so the model has to run less often
 src/hints.rs     the words, web addresses and file names a reply may copy from the request
 src/prompt.rs    the prompt, in the exact form the model was trained on
 src/wire.rs      the model's reply formats, JSON and compact
+src/guard.rs     words a request needs for a shutdown and other changes with a cost
+src/fit.rs       which way to mute, and the dock's modes on this Omarchy
+src/clock.rs     a time of day in a reminder as minutes from now
 src/talk.rs      the questions and reasons a reply may hold
 src/model.rs     loads the model and caches the evaluated prompt
 src/threads.rs   how many threads a request gets
@@ -640,7 +653,7 @@ Rust and Python share `tests/fixtures/prompt.json`, `wire.json`, `wire_v2.json` 
 
 ## Not checked yet
 
-0.4.3 is installed on the test laptop, and its plans were checked there. Nothing it planned has been applied on a desktop.
+0.4.3 is installed on the test laptop, and its plans were checked there. Nothing it planned has been applied on a desktop. 0.4.4 is not installed there yet. Its mute and dock changes are written from the scripts of Omarchy 4.6.2 and tested against a fake, and the night light that held Makase up has not been seen on a desktop, before the fix or after.
 
 1. The 0.4 text box with a person typing. `tools/check-plugin.py` reads the QML and `tools/update-rehearsal.sh` drives the session, and the box loaded on the laptop. Nobody has typed into it, watched a plan appear under the text or pressed Enter on one, because the laptop was locked during every trial and offline when 0.4.0 and 0.4.1 went out. Nobody has seen a slash command's listing in the box either. The longest, `/settings`, is 61 names in one wrapped paragraph.
 2. The updates to 0.4.0, 0.4.1 and 0.4.2 on a real desktop. The one from 0.3.2 straight to 0.4.3 ran there, with the download of the 0.4 model.
