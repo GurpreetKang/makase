@@ -109,7 +109,9 @@ impl Paths {
         let state = env("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/state"));
         let config = env("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
         let data = env("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share"));
-        let shared = env("XDG_DATA_DIRS").and_then(|dirs| dirs.into_string().ok()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+        let shared = env("XDG_DATA_DIRS")
+            .and_then(|dirs| dirs.into_string().ok())
+            .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
         let mut app_dirs = vec![data.join("applications"), data.join("flatpak/exports/share/applications")];
         app_dirs.extend(shared.split(':').filter(|dir| !dir.is_empty()).map(|dir| PathBuf::from(dir).join("applications")));
         app_dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
@@ -230,7 +232,14 @@ pub mod fake {
         /// The answer to the next `line` only. After it `reply` counts again.
         pub fn once(&self, line: &str, stdout: &str) -> &Self {
             let stdout = stdout.to_string();
-            self.once.borrow_mut().push((line.to_string(), Output { ok: true, stdout, ..Default::default() }));
+            self.once.borrow_mut().push((
+                line.to_string(),
+                Output {
+                    ok: true,
+                    stdout,
+                    ..Default::default()
+                },
+            ));
             self
         }
 

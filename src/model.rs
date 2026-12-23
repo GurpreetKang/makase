@@ -45,6 +45,19 @@ pub struct Timing {
     pub kept_tokens: i32,
 }
 
+impl Timing {
+    /// Counts another run of the model for the same request.
+    pub fn add(&mut self, more: &Timing) {
+        self.prompt_tokens += more.prompt_tokens;
+        self.cached_tokens += more.cached_tokens;
+        self.output_tokens += more.output_tokens;
+        self.prompt_ms += more.prompt_ms;
+        self.decode_ms += more.decode_ms;
+        self.steps += more.steps;
+        self.kept_tokens += more.kept_tokens;
+    }
+}
+
 /// Where `makase setup` puts the model: the user's data directory.
 pub fn user_model_path() -> Option<PathBuf> {
     if let Some(data) = crate::system::env("XDG_DATA_HOME").map(PathBuf::from) {

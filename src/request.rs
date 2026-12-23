@@ -12,9 +12,12 @@
 use crate::action::{Action, BindTarget};
 use crate::bind::{self, settle_terminal, settle_webapp};
 use crate::grammar::Lists;
+use crate::guard;
 use crate::hints::{capital, close_edge, open_edge, site, Hints};
+use crate::plan::{changes, is_half};
 use crate::policy::{self, Arg};
 use crate::settings::{self, Kind};
+use crate::wire::is_talk;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -26,6 +29,7 @@ const WHEN: &str = "In how many minutes?";
 /// Two of `talk::REASONS`.
 const NO_BIND: &str = "Makase cannot bind that.";
 const TOO_MANY: &str = "Makase makes up to three changes at a time.";
+const ONE_BY_ONE: &str = "Makase could not read all of that at once. Ask for one or two of those first.";
 
 /// One request, as it was typed and as the model gets to read it. Both have
 /// the same number of words.
@@ -59,6 +63,9 @@ impl Request {
         if let Some(reason) = self.beyond(&actions) {
             return Ok(vec![Action::Handoff { reason: reason.into() }]);
         }
+        if let Some(instead) = guard::check(&self.text, &actions) {
+            return Ok(vec![instead]);
+        }
         if let [action] = actions.as_mut_slice() {
             self.settle_site(action);
         }
@@ -74,6 +81,69 @@ impl Request {
             }
         }
         Ok(actions)
+    }
+
+    /// The things a request lists, each as a request of its own, when the
+    /// reply may have had no room for all of them. A reply holds three
+    /// settings, and one gap for both sides takes two of those. So with
+    /// "gaps 12, border 3 and rounding 8" the border was dropped without a
+    /// word, and with "border 3, rounding 8 and gaps 12" the outer gap was.
+    pub fn left_out(&self, actions: &[Action]) -> Option<Vec<String>> {
+        let spans = spans(&self.text);
+        if actions.len() != 3 || !actions.iter().any(is_half) || spans.len() != 3 {
+            return None;
+        }
+        let said = |(start, end): (usize, usize)| {
+            let words = &self.typed[start..end];
+            close_edge(&words.join(" ")).to_string()
+        };
+        let mut parts: Vec<String> = spans.into_iter().map(said).collect();
+        // "inner and outer gaps 12" is one thing in two pieces.
+        const GAP: &[&str] = &["inner", "outer", "gap", "both", "inside", "outside", "between", "edge"];
+        if parts.iter().filter(|part| GAP.iter().any(|word| part.to_lowercase().contains(word))).count() > 1 {
+            return None;
+        }
+        // "gaps, border and rounding to 8" gives the value once, at the end.
+        let digit = |text: &str| text.contains(|c: char| c.is_ascii_digit());
+        let value = parts[2].rsplit_once(" to ").map(|(_, value)| value.to_string()).filter(|value| digit(value));
+        if let Some(value) = value {
+            for part in &mut parts[..2] {
+                if !digit(part) && !part.contains(" to ") {
+                    *part = format!("{part} {value}");
+                }
+            }
+        }
+        Some(parts)
+    }
+
+    /// One reply out of the replies to the parts of `left_out`. `None` for a
+    /// part means the model's reply to it could not be used.
+    pub fn together(&self, whole: Vec<Action>, parts: Vec<(String, Option<Vec<Action>>)>) -> Vec<Action> {
+        let mut all: Vec<Action> = Vec::new();
+        for (part, actions) in parts {
+            match actions.filter(|actions| !actions.is_empty() && !actions.iter().any(is_talk)) {
+                Some(actions) => {
+                    for action in actions {
+                        if !all.contains(&action) {
+                            all.push(action);
+                        }
+                    }
+                }
+                None => {
+                    return vec![Action::Handoff {
+                        reason: format!("Makase did not understand \"{part}\", so nothing was planned."),
+                    }]
+                }
+            }
+        }
+        if changes(&all) > 3 {
+            return vec![Action::Handoff { reason: TOO_MANY.into() }];
+        }
+        // A part can read as something else on its own.
+        if !whole.iter().all(|action| all.contains(action)) {
+            return vec![Action::Handoff { reason: ONE_BY_ONE.into() }];
+        }
+        all
     }
 
     /// The model stops at 100 when it copies "volume 1000", as no value it was
@@ -296,30 +366,50 @@ fn is_script(word: &str) -> bool {
 }
 
 /// The things a request lists: `mute, lock and dim` is three.
-fn parts(text: &str) -> Vec<String> {
+pub fn parts(text: &str) -> Vec<String> {
+    let words: Vec<&str> = text.split(' ').collect();
+    let part = |(start, end): (usize, usize)| {
+        words[start..end]
+            .iter()
+            .filter(|word| !word.is_empty())
+            .map(|word| close_edge(word))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    spans(text).into_iter().map(part).collect()
+}
+
+/// Which words each of those is: where it starts and where it ends.
+fn spans(text: &str) -> Vec<(usize, usize)> {
     const BETWEEN: &[&str] = &["and", "then", "plus", "also", "&"];
     const NOTHING: &[&str] = &["please", "pls", "plz", "hey", "hi", "ok", "okay", "thanks", "thank you", "now"];
-    let mut parts = vec![String::new()];
-    for word in text.split(' ').filter(|word| !word.is_empty()) {
-        if BETWEEN.contains(&word) {
-            parts.push(String::new());
-            continue;
-        }
-        let part = parts.last_mut().expect("never empty");
-        if !part.is_empty() {
-            part.push(' ');
-        }
-        part.push_str(close_edge(word));
-        if word.ends_with([',', ';']) {
-            parts.push(String::new());
+    let words: Vec<&str> = text.split(' ').collect();
+    let mut spans = Vec::new();
+    let mut start = 0;
+    for (at, word) in words.iter().enumerate() {
+        if BETWEEN.contains(word) {
+            spans.push((start, at));
+            start = at + 1;
+        } else if word.ends_with([',', ';']) {
+            spans.push((start, at + 1));
+            start = at + 1;
         }
     }
-    parts.retain(|part| !part.is_empty() && !NOTHING.contains(&part.as_str()));
-    parts
+    spans.push((start, words.len()));
+    spans.retain(|(start, end)| {
+        let part = words[*start..*end]
+            .iter()
+            .map(|word| close_edge(word))
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        !part.is_empty() && !NOTHING.contains(&part.as_str())
+    });
+    spans
 }
 
 /// How many letters have to be added, dropped or changed.
-fn distance(a: &str, b: &str) -> usize {
+pub fn distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut row: Vec<usize> = (0..=b.len()).collect();
     for (i, x) in a.chars().enumerate() {
@@ -1370,6 +1460,57 @@ mod tests {
         let one = vec![cmd(&["reminder", "10", "buy milk, eggs, bread and butter"])];
         let typed = "remind me in 10 minutes to buy milk, eggs, bread and butter";
         assert_eq!(read(typed).settle(one.clone(), &[]).unwrap(), one);
+    }
+
+    #[test]
+    fn a_change_the_reply_had_no_room_for_is_asked_for_on_its_own() {
+        let set = |key: &str, to: &str| Action::Set { key: key.into(), to: to.into() };
+        let gaps = |to: &str| vec![set("general.gaps_in", to), set("general.gaps_out", to)];
+        let with = |to: &str, last: Action| [gaps(to), vec![last]].concat();
+        let (border, rounding) = (set("general.border_size", "3"), set("decoration.rounding", "8"));
+
+        let request = read("Gaps 12, border 3 and rounding 8");
+        let whole = with("12", rounding.clone());
+        let parts = request.left_out(&whole).unwrap();
+        assert_eq!(parts, ["Gaps 12", "border 3", "rounding 8"]);
+        let replies = [gaps("12"), vec![border.clone()], vec![rounding.clone()]];
+        let answered = |replies: &[Vec<Action>]| parts.iter().cloned().zip(replies.iter().cloned().map(Some)).collect::<Vec<_>>();
+        assert_eq!(
+            request.together(whole.clone(), answered(&replies)),
+            [gaps("12"), vec![border.clone(), rounding.clone()]].concat()
+        );
+
+        // The part nobody understood is named.
+        let mut some = answered(&replies);
+        some[1].1 = Some(vec![Action::Ask { question: WHEN.into() }]);
+        let said = |actions: Vec<Action>| match actions.as_slice() {
+            [Action::Handoff { reason }] => reason.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(said(request.together(whole.clone(), some.clone())).contains("\"border 3\""));
+        some[1].1 = None;
+        assert!(said(request.together(whole.clone(), some)).contains("\"border 3\""));
+        // More came out than went in.
+        let more = [gaps("12"), vec![border.clone(), set("animations.enabled", "off")], vec![rounding.clone()]];
+        assert_eq!(said(request.together(whole.clone(), answered(&more))), TOO_MANY);
+
+        let parts = read("gaps, border and rounding to 8").left_out(&with("8", rounding.clone())).unwrap();
+        assert_eq!(parts, ["gaps 8", "border 8", "rounding to 8"]);
+
+        // Nor is a plan made when a part alone says something else.
+        let other = [vec![cmd(&["hyprland", "window", "gaps", "toggle"])], vec![border.clone()], vec![rounding.clone()]];
+        assert_eq!(said(request.together(whole.clone(), answered(&other))), ONE_BY_ONE);
+
+        // One thing said in pieces.
+        for typed in ["rounding 8, inner and outer gaps 12", "inner and outer gaps 12 and rounding 8", "gaps 12, inner and outer"] {
+            assert!(read(typed).left_out(&whole).is_none(), "{typed}");
+        }
+
+        // There was room for all of it.
+        assert!(read("gaps 12 and rounding 8").left_out(&whole).is_none());
+        assert!(read("volume 40, border 3 and rounding 8")
+            .left_out(&[set("audio.volume", "40%"), border, rounding])
+            .is_none());
     }
 
     #[test]

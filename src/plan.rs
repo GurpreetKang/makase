@@ -4,6 +4,7 @@
 use crate::action::{Action, BindTarget};
 use crate::bind;
 use crate::catalog::Catalog;
+use crate::fit::{self, Sound};
 use crate::menu;
 use crate::policy::{self, Arg, Rule, Tier};
 use crate::renames::Rename;
@@ -204,10 +205,62 @@ fn spelled_here(argv: &[String], catalog: &Catalog, paths: &Paths) -> Result<Vec
     Ok(catalog.modern(argv))
 }
 
+/// Mutes or unmutes. Omarchy has one command that flips it, so that one runs
+/// when it is the other way now, and nothing runs when it is that way already.
+fn mute_step(action: &Action, sound: Sound, muted: bool, catalog: &Catalog, sys: &dyn System, paths: &Paths) -> Result<Step, String> {
+    let (toggle, rule) = command(&sound.toggle(), catalog, paths)?;
+    let (name, verb) = (sound.name(), if muted { "Mute" } else { "Unmute" });
+    let state = sound.is_muted(sys);
+    let already = state == Some(muted);
+    Ok(Step {
+        // Unread, it may go the wrong way, and the user should know.
+        tier: if state.is_none() { Tier::Confirm } else { policy::tier(rule, &toggle) },
+        summary: match state {
+            Some(_) if already => format!("The {name} is {} already", if muted { "muted" } else { "on" }),
+            Some(_) => format!("{verb} the {name}"),
+            None => format!("Mute or unmute the {name}. Makase could not read which it is now"),
+        },
+        detail: if already { "nothing to run".into() } else { format!("omarchy {}", toggle.join(" ")) },
+        replaces: None,
+        renamed: None,
+        runs: if already { Vec::new() } else { toggle },
+        action: action.clone(),
+    })
+}
+
+/// True for a step that has nothing to change.
+fn is_done_already(step: &Step) -> bool {
+    matches!(&step.action, Action::Cmd { argv } if fit::mute(argv).is_some()) && step.runs.is_empty()
+}
+
+/// Settings that one word in a request sets together, such as "gaps 12".
+const PAIRS: &[[&str; 2]] = &[["general.gaps_in", "general.gaps_out"], ["decoration.active_opacity", "decoration.inactive_opacity"]];
+
+/// True for a setting that often comes with another one.
+pub fn is_half(action: &Action) -> bool {
+    matches!(action, Action::Set { key, .. } if PAIRS.iter().flatten().any(|half| half == key))
+}
+
+/// How many changes the user would count. The gaps between windows and at the
+/// screen edge are two settings, and one change when both get the same value.
+pub fn changes(actions: &[Action]) -> usize {
+    let value = |wanted: &str| {
+        actions.iter().find_map(|action| match action {
+            Action::Set { key, to } if key == wanted => Some(to),
+            _ => None,
+        })
+    };
+    let pairs = PAIRS.iter().filter(|[one, other]| value(one).is_some_and(|to| value(other) == Some(to)));
+    actions.len() - pairs.count()
+}
+
 fn step(action: &Action, catalog: &Catalog, sys: &dyn System, paths: &Paths, bindings: &mut Option<String>) -> Result<Step, String> {
     match action {
         Action::Ask { .. } | Action::Handoff { .. } => Err("a question cannot be mixed with changes".into()),
         Action::Cmd { argv } => {
+            if let Some((sound, muted)) = fit::mute(argv) {
+                return mute_step(action, sound, muted, catalog, sys, paths);
+            }
             let (argv, rule) = command(argv, catalog, paths)?;
             let runs = spelled_here(&argv, catalog, paths)?;
             Ok(Step {
@@ -329,7 +382,7 @@ pub fn build(id: &str, actions: &[Action], catalog: &Catalog, sys: &dyn System, 
         [] => return Err("there is nothing to do".into()),
         [Action::Ask { question }] => return Ok(Outcome::Question(short(question))),
         [Action::Handoff { reason }] => return Ok(Outcome::Handoff(short(reason))),
-        _ if actions.len() > MAX_ACTIONS || actions.iter().any(is_talk) => {
+        _ if changes(actions) > MAX_ACTIONS || actions.iter().any(is_talk) => {
             return Err(format!("Makase makes up to {MAX_ACTIONS} changes at a time"));
         }
         _ => {}
@@ -344,6 +397,10 @@ pub fn build(id: &str, actions: &[Action], catalog: &Catalog, sys: &dyn System, 
             }
         }
         steps.push(next);
+    }
+    if steps.iter().all(is_done_already) {
+        let said: Vec<String> = steps.iter().map(|step| format!("{}.", step.summary)).collect();
+        return Ok(Outcome::Question(said.join(" ")));
     }
     let lines = |pick: fn(&Step) -> Option<&str>| steps.iter().filter_map(pick).collect::<Vec<_>>().join("\n");
     let replaces = lines(|s| s.replaces.as_deref());
@@ -410,6 +467,56 @@ mod tests {
     use crate::action::BindTarget;
     use crate::catalog::tests::FIXTURE;
     use crate::system::fake::{temp_paths, FakeSystem};
+
+    #[test]
+    fn a_microphone_that_is_muted_is_not_unmuted_by_muting_it() {
+        let (sys, paths) = (FakeSystem::default(), temp_paths());
+        let catalog = Catalog::from_json(OMARCHY_4_5).unwrap();
+        let (mute, unmute) = (cmd("audio input muted on"), cmd("audio input muted off"));
+        let plan = |actions: &[Action]| build("a1", actions, &catalog, &sys, &paths).unwrap();
+        let said = |outcome: Outcome| match outcome {
+            Outcome::Plan(plan) => format!("{} | {} | {:?}", plan.summary, plan.detail, plan.tier),
+            Outcome::Question(text) | Outcome::Handoff(text) => text,
+        };
+        // The desktop does not say how it is.
+        assert_eq!(
+            said(plan(std::slice::from_ref(&mute))),
+            "Mute or unmute the microphone. Makase could not read which it is now | omarchy audio input mute | Confirm"
+        );
+        sys.reply("wpctl get-volume @DEFAULT_AUDIO_SOURCE@", "Volume: 0.40\n");
+        assert_eq!(said(plan(std::slice::from_ref(&mute))), "Mute the microphone | omarchy audio input mute | Apply");
+        assert_eq!(said(plan(std::slice::from_ref(&unmute))), "The microphone is on already.");
+        sys.reply("wpctl get-volume @DEFAULT_AUDIO_SOURCE@", "Volume: 0.40 [MUTED]\n");
+        assert_eq!(said(plan(std::slice::from_ref(&mute))), "The microphone is muted already.");
+        assert_eq!(said(plan(std::slice::from_ref(&unmute))), "Unmute the microphone | omarchy audio input mute | Apply");
+        // Beside another change it says so and does nothing.
+        assert_eq!(
+            said(plan(&[mute, cmd("toggle bar")])),
+            "The microphone is muted already\nShow or hide the bar | nothing to run\nomarchy toggle bar | Apply"
+        );
+    }
+
+    #[test]
+    fn one_gap_for_both_sides_counts_as_one_change() {
+        let set = |key: &str, to: &str| Action::Set { key: key.into(), to: to.into() };
+        let both = [
+            set("general.gaps_in", "12"),
+            set("general.gaps_out", "12"),
+            set("general.border_size", "3"),
+            set("decoration.rounding", "8"),
+        ];
+        assert_eq!((changes(&both), changes(&both[1..]), changes(&[])), (3, 3, 0));
+        let apart = [set("general.gaps_in", "5"), both[1].clone(), both[2].clone(), both[3].clone()];
+        assert_eq!(changes(&apart), 4);
+        let opacity = [set("decoration.active_opacity", "90%"), set("decoration.inactive_opacity", "90%")];
+        assert_eq!((changes(&opacity), changes(&[&both[..], &opacity].concat())), (1, 4));
+
+        let (sys, paths) = (FakeSystem::default(), temp_paths());
+        std::fs::write(paths.hypr_dir.join("looknfeel.lua"), "").unwrap();
+        let catalog = Catalog::from_json(OMARCHY_4_5).unwrap();
+        assert!(matches!(build("a1", &both, &catalog, &sys, &paths), Ok(Outcome::Plan(plan)) if plan.steps.len() == 4));
+        assert!(build("a1", &apart, &catalog, &sys, &paths).unwrap_err().contains("up to 3"));
+    }
 
     const OMARCHY_4_5: &str = include_str!("../tests/fixtures/commands-4.5.0.json");
 

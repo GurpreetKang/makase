@@ -384,6 +384,17 @@ pub static RULES: &[Rule] = &[
     rule!(&["restart", "shell"], &[], 0, Apply, Revert::None, "Restart the desktop shell"),
 ];
 
+/// Commands Makase turns a reply into. The model was never taught them, so
+/// they are no part of the grammar, the reply form or the training export.
+static LATER: &[Rule] = &[rule!(
+    &["dock", "visibility"],
+    &[Arg::OneOf(&["always", "first-app", "hidden", "off"])],
+    1,
+    Apply,
+    Revert::ProbeSelf,
+    "Show the dock: {}"
+)];
+
 /// The whole table as JSON. The training scripts build their examples from
 /// this, so they cannot drift from what the binary accepts.
 pub fn export() -> serde_json::Value {
@@ -483,6 +494,7 @@ pub fn tier(rule: &Rule, argv: &[String]) -> Tier {
 pub fn find(argv: &[String]) -> Option<&'static Rule> {
     RULES
         .iter()
+        .chain(LATER)
         .filter(|r| r.prefix.len() <= argv.len() && r.prefix.iter().zip(argv).all(|(p, a)| p == a))
         .max_by_key(|r| r.prefix.len())
 }
@@ -577,6 +589,15 @@ pub fn summary(rule: &Rule, argv: &[String]) -> String {
     if rule.prefix == ["reminder"] && !shown.is_empty() {
         let head = format!("Remind me in {}", shown[0].parse().map_or(shown[0].clone(), crate::request::spoken_minutes));
         return if shown.len() > 1 { format!("{head}: {}", shown[1..].join(" ")) } else { head };
+    }
+    if rule.prefix == ["dock", "visibility"] {
+        return match shown.first().map(String::as_str) {
+            Some("always") => "Keep the dock in view",
+            Some("first-app") => "Show the dock until a window opens",
+            Some("hidden") => "Hide the dock until you point at the edge",
+            _ => "Turn the dock off",
+        }
+        .into();
     }
     let args = shown.join(" ");
     let filled = if args.is_empty() { "toggle".to_string() } else { args };

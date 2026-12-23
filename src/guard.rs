@@ -1,0 +1,717 @@
+//! Some changes cost the user their work or do the opposite of what they
+//! said. The request has to ask for those in so many words.
+//!
+//! The model always writes the nearest thing it knows. For "turn it off" that
+//! was a shutdown, for "stop spotify from starting at login" it was a line
+//! that starts Spotify at login. So the words of the request are held against
+//! the reply here, and where they do not fit the user gets a sentence instead
+//! of a plan. A keybinding does nothing when it is made and is not checked.
+
+use crate::action::Action;
+use crate::request::{distance, parts};
+
+const NO_COMMAND: &str = "Makase has no command for that.";
+const SAID_NOT_TO: &str = "Makase did not plan that, because you said not to.";
+const ALL_WINDOWS: &str = "Makase can close every window at once, but not only some of them. For that, type: close all windows";
+const AUTOSTART: &str = "Makase cannot take a program out of autostart. Its line is in ~/.config/hypr/autostart.lua.";
+const OFF_THE_BAR: &str = "Makase cannot take things off the bar. In a terminal, omarchy plugin list names them and omarchy plugin disable takes one off.";
+const SAVE_AS: &str = "Makase cannot save a setup yet.";
+const TURN_OFF: &str = "Turn what off?";
+const TURN_ON: &str = "Turn what on?";
+/// One of `talk::QUESTIONS`.
+const RESTART: &str = "Restart what: Wi-Fi, Bluetooth, audio, the shell or the computer?";
+
+const COMPUTER: &[&str] = &[
+    "computer",
+    "laptop",
+    "pc",
+    "machine",
+    "system",
+    "desktop",
+    "notebook",
+    "workstation",
+    "box",
+    "thinkpad",
+    "framework",
+    "macbook",
+    "omarchy",
+    "linux",
+    "os",
+];
+/// Words between the ones that count.
+const FILLER: &[&str] = &[
+    "a",
+    "the",
+    "my",
+    "this",
+    "that",
+    "it",
+    "its",
+    "me",
+    "us",
+    "you",
+    "your",
+    "our",
+    "to",
+    "let",
+    "please",
+    "pls",
+    "just",
+    "ever",
+    "whole",
+    "entire",
+    "thing",
+    "stuff",
+    "from",
+    "automatically",
+    "want",
+    "need",
+    "do",
+    "of",
+    "out",
+    "down",
+    "off",
+    "right",
+    "now",
+    "again",
+    "can",
+    "could",
+    "would",
+    "i",
+    "for",
+    "so",
+    "all",
+    "go",
+    "ahead",
+    "and",
+];
+const NOT: &[&str] = &[
+    "don't", "dont", "not", "never", "no", "without", "cancel", "abort", "stop", "avoid", "prevent", "won't", "can't", "cannot",
+];
+
+type Words = Vec<String>;
+
+fn words(part: &str) -> Words {
+    let edge = |c: char| !c.is_alphanumeric();
+    part.to_lowercase()
+        .replace('\u{2019}', "'")
+        .split(' ')
+        .map(|word| word.trim_matches(edge).to_string())
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+fn one_of(word: &str, list: &[&str]) -> bool {
+    list.contains(&word)
+}
+
+/// One of `list`, with a typing slip forgiven in a longer word.
+fn meant(word: &str, list: &[&str]) -> bool {
+    list.iter().any(|right| *right == word || right.len() >= 6 && word.len() >= 5 && distance(word, right) == 1)
+}
+
+/// Where a word of `first` stands with a word of `second` at most `gap` words
+/// behind it, as in "shut the laptop down". Gives both places.
+fn pair(part: &Words, first: &[&str], second: &[&str], gap: usize) -> Option<(usize, usize)> {
+    (0..part.len()).filter(|at| one_of(&part[*at], first)).find_map(|at| {
+        let end = part.len().min(at + gap + 2);
+        (at + 1..end).find(|other| one_of(&part[*other], second)).map(|other| (at, other))
+    })
+}
+
+fn has(part: &Words, list: &[&str]) -> bool {
+    part.iter().any(|word| one_of(word, list))
+}
+
+/// Whether the words in front of `at` turn it around: "do not let it reboot".
+/// "Do not forget to reboot" does not.
+fn negated(part: &Words, at: usize) -> bool {
+    part[..at]
+        .iter()
+        .rev()
+        .find(|word| !one_of(word, FILLER) && !one_of(word, COMPUTER))
+        .is_some_and(|word| one_of(word, NOT))
+}
+
+const TURN: &[&str] = &["turn", "switch", "turning", "switching", "turned"];
+
+/// Where a part asks to shut the computer down.
+fn shutdown(part: &Words) -> Option<usize> {
+    // "turn my laptop screen off" is about something else.
+    const OTHER: &[&str] = &[
+        "screen",
+        "display",
+        "monitor",
+        "screens",
+        "monitors",
+        "wifi",
+        "wi-fi",
+        "bluetooth",
+        "keyboard",
+        "touchpad",
+        "touchscreen",
+        "sound",
+        "audio",
+        "speakers",
+        "mic",
+        "microphone",
+        "webcam",
+        "camera",
+        "backlight",
+        "dock",
+        "bar",
+        "animations",
+        "tray",
+        "notifications",
+        "lights",
+        "light",
+    ];
+    let one = part
+        .iter()
+        .position(|word| meant(word, &["shutdown", "shutdowns", "shut-down", "poweroff", "power-off", "powerdown", "power-down"]));
+    let two = pair(part, &["shut", "shuts", "shutting"], &["down"], 4).or_else(|| pair(part, &["power", "powers", "powering"], &["off", "down"], 4));
+    let turn = pair(part, TURN, &["off"], 4).or_else(|| pair(part, &["shut"], &["off"], 4)).filter(|_| has(part, COMPUTER));
+    one.or_else(|| two.or(turn).filter(|_| !has(part, OTHER)).map(|(at, _)| at))
+}
+
+/// Where a part asks to restart the computer.
+fn reboot(part: &Words) -> Option<usize> {
+    if let Some(at) = part.iter().position(|word| word.starts_with("reboot") || meant(word, &["re-boot", "reboot"])) {
+        return Some(at);
+    }
+    pair(part, &["power"], &["cycle"], 0)
+        .map(|(at, _)| at)
+        .or_else(|| restart(part).filter(|at| restarts_computer(part, *at)))
+}
+
+fn restart(part: &Words) -> Option<usize> {
+    part.iter().position(|word| word.starts_with("restart") || meant(word, &["restart"]))
+}
+
+/// "restart the computer" and "restart now", but not "restart firefox".
+fn restarts_computer(part: &Words, at: usize) -> bool {
+    const AFTER: &[&str] = &[
+        "when",
+        "after",
+        "because",
+        "if",
+        "in",
+        "with",
+        "once",
+        "time",
+        "quickly",
+        "immediately",
+        "asap",
+        "everything",
+        "device",
+        "hyprland",
+    ];
+    let next = part[at + 1..].iter().find(|word| !one_of(word, FILLER));
+    next.is_none_or(|word| one_of(word, AFTER) || meant(word, COMPUTER)) || has(part, COMPUTER)
+}
+
+/// Where a part asks to log out.
+fn logout(part: &Words) -> Option<usize> {
+    let one = part.iter().position(|word| meant(word, &["logout", "logoff", "log-out", "log-off", "signout", "sign-out"]));
+    let two = pair(part, &["log", "logs", "logging", "logged", "sign", "signs", "signing"], &["out", "off"], 3);
+    let session = pair(
+        part,
+        &["end", "exit", "quit", "leave", "close", "finish", "kill", "terminate"],
+        &["session", "hyprland", "omarchy"],
+        3,
+    );
+    one.or(two.or(session).map(|(at, _)| at))
+}
+
+/// Where a part asks to close every window. "Close all windows but this one"
+/// and "close all firefox windows" do not.
+fn close_all(part: &Words) -> Option<usize> {
+    const CLOSE: &[&str] = &["close", "closes", "closing", "kill", "quit", "exit", "shut", "clear", "end", "terminate", "nuke", "dismiss"];
+    const NOT_ALL: &[&str] = &[
+        "except",
+        "but",
+        "other",
+        "others",
+        "workspace",
+        "current",
+        "focused",
+        "active",
+        "besides",
+        "apart",
+        "monitor",
+        "screen",
+        "minimized",
+        "hidden",
+    ];
+    const BETWEEN: &[&str] = &[
+        "open", "opened", "running", "of", "the", "my", "these", "those", "them", "single", "this", "at", "once", "now", "please", "down", "up", "out",
+    ];
+    const WINDOWS: &[&str] = &[
+        "window",
+        "windows",
+        "app",
+        "apps",
+        "application",
+        "applications",
+        "program",
+        "programs",
+        "things",
+        "thing",
+        "stuff",
+    ];
+    let at = part.iter().position(|word| one_of(word, CLOSE))?;
+    if has(part, NOT_ALL) {
+        return None;
+    }
+    if has(part, &["everything"]) {
+        return Some(at);
+    }
+    let all = part.iter().position(|word| one_of(word, &["all", "every", "each"]))?;
+    let next = part[all + 1..].iter().find(|word| !one_of(word, BETWEEN));
+    next.is_none_or(|word| meant(word, WINDOWS)).then_some(at)
+}
+
+/// Whether a part takes a program out of autostart rather than putting it in.
+fn stops_starting(part: &Words, program: &str) -> bool {
+    const LOGIN: &[&str] = &[
+        "login",
+        "log",
+        "startup",
+        "start-up",
+        "autostart",
+        "auto-start",
+        "autostarting",
+        "boot",
+        "start",
+        "starts",
+        "starting",
+        "launch",
+        "launches",
+        "launching",
+        "open",
+        "opening",
+    ];
+    const OUT: &[&str] = &[
+        "stop",
+        "stops",
+        "remove",
+        "disable",
+        "delete",
+        "cancel",
+        "prevent",
+        "never",
+        "don't",
+        "dont",
+        "not",
+        "no",
+        "without",
+        "drop",
+        "unset",
+        "keeps",
+        "kill",
+        "exclude",
+        "doesn't",
+        "shouldn't",
+    ];
+    let about = has(part, LOGIN) || part.iter().any(|word| word == program);
+    let out = has(part, OUT) || pair(part, TURN, &["off"], 2).is_some() || pair(part, &["take", "get", "kick"], &["out", "off", "rid"], 4).is_some();
+    about && out && !has(part, &["forget", "fail"])
+}
+
+/// Whether a part takes something off the bar: "remove bluetooth from the bar".
+fn off_the_bar(part: &Words) -> bool {
+    const ARTICLES: &[&str] = &["the", "my", "a", "of", "rid", "off", "out", "this", "that", "please"];
+    let verb = part.iter().position(|word| {
+        one_of(
+            word,
+            &["remove", "hide", "take", "delete", "drop", "disable", "get", "kick", "clear", "don't", "dont", "stop"],
+        )
+    });
+    let verb = verb.or_else(|| pair(part, TURN, &["off"], 0).map(|(_, off)| off));
+    let Some(verb) = verb else { return false };
+    let bar = |word: &String| one_of(word, &["bar", "topbar", "menubar", "statusbar"]);
+    (verb + 2..part.len()).any(|at| {
+        one_of(&part[at], &["from", "off", "in", "on", "out"])
+            && part[at + 1..].iter().take(4).any(bar)
+            && part[verb + 1..at].iter().any(|word| !one_of(word, ARTICLES) && !bar(word))
+    })
+}
+
+fn is_about_the_bar(action: &Action) -> bool {
+    match action {
+        Action::Cmd { argv } => argv.starts_with(&["bar".to_string(), "background".to_string()]),
+        Action::Set { key, .. } => key.starts_with("clock."),
+        // A question or a refusal is the model's own way out.
+        Action::Ask { .. } | Action::Handoff { .. } => true,
+        _ => false,
+    }
+}
+
+/// "save this look as work", "store my current setup".
+fn saves_a_setup(all: &Words) -> bool {
+    const SETUP: &[&str] = &[
+        "look",
+        "setup",
+        "layout",
+        "config",
+        "configuration",
+        "settings",
+        "arrangement",
+        "state",
+        "session",
+        "profile",
+        "desktop",
+        "style",
+        "theme",
+    ];
+    let mut all = all.iter().skip_while(|word| one_of(word, &["please", "pls", "can", "could", "you", "hey", "makase"]));
+    if !all.next().is_some_and(|word| one_of(word, &["save", "store", "remember", "keep"])) {
+        return false;
+    }
+    let rest: Vec<&str> = all.map(String::as_str).collect();
+    let this = rest.first().is_some_and(|word| one_of(word, &["this", "my", "the", "current", "it", "everything", "that"]));
+    this && (rest.iter().take(4).any(|word| one_of(word, SETUP)) || rest.get(1) == Some(&"as"))
+}
+
+fn runs(action: &Action, command: &[&str]) -> bool {
+    matches!(action, Action::Cmd { argv } if argv.iter().map(String::as_str).eq(command.iter().copied()))
+}
+
+/// What the user gets instead of `actions`, or `None` when they fit `text`.
+pub fn check(text: &str, actions: &[Action]) -> Option<Action> {
+    let handoff = |reason: &str| Some(Action::Handoff { reason: reason.into() });
+    let ask = |question: &str| Some(Action::Ask { question: question.into() });
+    let all = words(text);
+    let parts: Vec<Words> = parts(&text.to_lowercase()).iter().map(|part| words(part)).collect();
+
+    // "turn it off" on its own names nothing, whatever the model made of it.
+    const NOTHING_NAMED: &[&str] = &[
+        "it", "that", "this", "thing", "the", "please", "pls", "can", "could", "you", "now", "again", "just", "ok", "okay", "hey", "back",
+    ];
+    let bare = |last: &str| has(&all, &[last]) && all.iter().all(|word| word == last || one_of(word, TURN) || word == "shut" || one_of(word, NOTHING_NAMED));
+    if bare("off") {
+        return ask(TURN_OFF);
+    }
+    if bare("on") {
+        return ask(TURN_ON);
+    }
+
+    // Each finds the place in a part that asks for the action.
+    let asked = |find: &dyn Fn(&Words) -> Option<usize>, otherwise: Action| -> Option<Action> {
+        let mut said = parts.iter().filter_map(|part| find(part).map(|at| negated(part, at))).peekable();
+        if said.peek().is_none() {
+            return Some(otherwise);
+        }
+        said.all(|not| not).then(|| Action::Handoff { reason: SAID_NOT_TO.into() })
+    };
+    let no_command = || Action::Handoff { reason: NO_COMMAND.into() };
+    for action in actions {
+        let instead = if runs(action, &["system", "shutdown"]) {
+            let says_off = has(&all, &["off"]);
+            asked(&shutdown, if says_off { Action::Ask { question: TURN_OFF.into() } } else { no_command() })
+        } else if runs(action, &["system", "reboot"]) {
+            // "turn it off and on again"
+            let cycle = all.windows(3).any(|three| three == ["off", "and", "on"]);
+            let something = parts.iter().any(|part| restart(part).is_some());
+            let otherwise = if something { Action::Ask { question: RESTART.into() } } else { no_command() };
+            if cycle {
+                None
+            } else {
+                asked(&reboot, otherwise)
+            }
+        } else if runs(action, &["system", "logout"]) {
+            asked(&logout, no_command())
+        } else if runs(action, &["hyprland", "window", "close", "all"]) {
+            asked(&close_all, Action::Handoff { reason: ALL_WINDOWS.into() })
+        } else if let Action::Start { program } = action {
+            parts.iter().any(|part| stops_starting(part, program)).then(|| Action::Handoff { reason: AUTOSTART.into() })
+        } else {
+            None
+        };
+        if instead.is_some() {
+            return instead;
+        }
+    }
+    if parts.iter().any(off_the_bar) && !actions.iter().any(is_about_the_bar) {
+        return handoff(OFF_THE_BAR);
+    }
+    let kept = |action: &Action| match action {
+        Action::Cmd { argv } => argv[0] == "capture" || argv[0] == "reminder",
+        Action::Ask { .. } | Action::Handoff { .. } => true,
+        _ => false,
+    };
+    if saves_a_setup(&all) && !actions.iter().any(kept) {
+        return handoff(SAVE_AS);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cmd(line: &str) -> Action {
+        Action::Cmd {
+            argv: line.split(' ').map(String::from).collect(),
+        }
+    }
+
+    fn said(text: &str, action: &Action) -> String {
+        match check(text, std::slice::from_ref(action)) {
+            None => "ok".into(),
+            Some(Action::Ask { question }) => question,
+            Some(Action::Handoff { reason }) => reason,
+            Some(other) => panic!("{other:?}"),
+        }
+    }
+
+    fn all(action: &Action, wanted: &str, requests: &[&str]) {
+        for text in requests {
+            assert_eq!(said(text, action), wanted, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_shutdown_has_to_be_asked_for() {
+        let action = cmd("system shutdown");
+        all(
+            &action,
+            "ok",
+            &[
+                "shut down",
+                "shutdown",
+                "shut it down",
+                "shut the whole thing down",
+                "power off",
+                "power it off",
+                "power down the machine",
+                "poweroff",
+                "turn off the computer",
+                "turn my laptop off",
+                "switch the pc off now",
+                "please shut down, thanks",
+                "mute and shut down",
+                "don't forget to shut down",
+                "Shut Down!",
+                "shutdwn the laptop",
+                "lock and then power off",
+                "shut down my computer at once",
+            ],
+        );
+        all(
+            &action,
+            TURN_OFF,
+            &[
+                "off",
+                "turn off",
+                "turn it off",
+                "Turn that off.",
+                "switch it off",
+                "shut it off",
+                "please turn this off",
+                "turn my laptop screen off",
+                "turn the lamp off",
+            ],
+        );
+        all(&action, NO_COMMAND, &["my computer is slow", "sleep", "bye", "goodnight"]);
+        all(
+            &action,
+            SAID_NOT_TO,
+            &[
+                "do not shut down",
+                "don't turn off the computer",
+                "don\u{2019}t shut down",
+                "never let my laptop shut down",
+                "cancel the shutdown",
+                "stop the computer from shutting down",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_restart_and_a_logout_have_to_be_asked_for() {
+        let action = cmd("system reboot");
+        all(
+            &action,
+            "ok",
+            &[
+                "reboot",
+                "restart",
+                "restart the computer",
+                "restart my machine now",
+                "reboot this thing",
+                "rebooting time",
+                "restart it",
+                "restart because of the update",
+                "power cycle",
+                "turn it off and on again",
+                "please reboot",
+                "restart omarchy",
+                "restart the compter",
+            ],
+        );
+        all(&action, NO_COMMAND, &["my computer is slow", "fix it"]);
+        all(&action, RESTART, &["restart firefox", "restart the printer"]);
+        all(
+            &action,
+            SAID_NOT_TO,
+            &[
+                "do not reboot",
+                "don't restart",
+                "stop rebooting",
+                "update without rebooting",
+                "never restart the computer automatically",
+            ],
+        );
+
+        let action = cmd("system logout");
+        all(
+            &action,
+            "ok",
+            &[
+                "log out",
+                "logout",
+                "log me out",
+                "log me out of the session",
+                "sign out",
+                "log off",
+                "end this session",
+                "exit hyprland",
+                "sign me out please",
+            ],
+        );
+        all(&action, NO_COMMAND, &["save my current desktop as presentation mode", "change user"]);
+        all(&action, SAID_NOT_TO, &["do not log out", "don't log me out"]);
+    }
+
+    #[test]
+    fn closing_every_window_has_to_be_asked_for() {
+        let action = cmd("hyprland window close all");
+        all(
+            &action,
+            "ok",
+            &[
+                "close all windows",
+                "close all my windows",
+                "close everything",
+                "kill all windows",
+                "close every window",
+                "close all the open apps",
+                "quit all programs",
+                "close them all",
+                "close all",
+                "shut all windows down",
+            ],
+        );
+        all(
+            &action,
+            ALL_WINDOWS,
+            &[
+                "close this window",
+                "close the window",
+                "close windows",
+                "close all other windows",
+                "close all windows on this workspace",
+                "close everything but firefox",
+                "close all firefox windows",
+                "quit",
+            ],
+        );
+        all(&action, SAID_NOT_TO, &["don't close all windows", "never close everything"]);
+    }
+
+    #[test]
+    fn starting_a_program_at_login_is_not_the_way_to_stop_it() {
+        let action = Action::Start { program: "spotify".into() };
+        all(
+            &action,
+            AUTOSTART,
+            &[
+                "stop spotify from starting at login",
+                "don't start spotify at login",
+                "remove spotify from startup",
+                "disable autostart for spotify",
+                "turn off autostart for spotify",
+                "spotify should no longer start at login",
+                "take spotify out of autostart",
+                "spotify keeps starting when i log in",
+                "never launch spotify at boot",
+            ],
+        );
+        all(
+            &action,
+            "ok",
+            &[
+                "start spotify at login",
+                "autostart spotify",
+                "launch spotify when i log in",
+                "don't forget to start spotify at login",
+                "stop the music and start spotify at login",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_widget_is_not_taken_off_the_bar_by_turning_the_thing_off() {
+        all(
+            &cmd("bluetooth power off"),
+            OFF_THE_BAR,
+            &[
+                "remove bluetooth from the bar",
+                "take bluetooth off my top bar",
+                "get rid of the bluetooth icon in the bar",
+                "hide bluetooth on the bar",
+            ],
+        );
+        all(
+            &cmd("bluetooth power off"),
+            "ok",
+            &["turn off bluetooth", "turn off bluetooth and move the bar", "bluetooth off"],
+        );
+        all(&cmd("toggle bar"), OFF_THE_BAR, &["hide the battery from the bar"]);
+        all(
+            &cmd("toggle bar"),
+            "ok",
+            &[
+                "hide the bar",
+                "turn off the bar",
+                "take the bar off the screen",
+                "hide the top bar on this monitor",
+                "remove the bar",
+            ],
+        );
+        all(&cmd("bar background none"), "ok", &["remove the background from the bar"]);
+        let clock = Action::Set {
+            key: "clock.seconds".into(),
+            to: "off".into(),
+        };
+        all(&clock, "ok", &["remove the seconds from the bar", "hide the date in the bar"]);
+    }
+
+    #[test]
+    fn a_setup_cannot_be_saved() {
+        all(
+            &cmd("theme set kanagawa"),
+            SAVE_AS,
+            &["save this look as work", "save my current setup", "please save this as home", "remember this layout"],
+        );
+        all(&cmd("capture screenshot"), "ok", &["save this screen as a picture"]);
+        all(
+            &cmd("reminder 10 call mom"),
+            "ok",
+            &["remember to call mom in 10 minutes", "remember my session in 10 minutes"],
+        );
+        all(
+            &cmd("powerprofiles set battery power-saver"),
+            "ok",
+            &["save battery", "save my battery", "save as much power as possible"],
+        );
+    }
+
+    #[test]
+    fn on_and_off_alone_are_a_question_whatever_the_model_made_of_them() {
+        all(&cmd("bluetooth power off"), TURN_OFF, &["off", "turn it off", "okay turn it off now"]);
+        all(&cmd("toggle nightlight"), TURN_ON, &["on", "turn it on", "turn that back on"]);
+        all(&cmd("toggle nightlight"), "ok", &["night light on", "turn on the night light", "warm"]);
+    }
+}

@@ -254,7 +254,11 @@ mod tests {
         // A key taken from something else can be given back.
         let paths = temp_paths();
         std::fs::write(paths.state_dir.join("setup-key"), "SUPER + CTRL + M\n").unwrap();
-        std::fs::write(paths.bindings(), "hl.unbind(\"SUPER + CTRL + M\") o.bind(\"SUPER + CTRL + M\", \"Makase\", {}) -- makase:1.0\n").unwrap();
+        std::fs::write(
+            paths.bindings(),
+            "hl.unbind(\"SUPER + CTRL + M\") o.bind(\"SUPER + CTRL + M\", \"Makase\", {}) -- makase:1.0\n",
+        )
+        .unwrap();
         record_applied(&paths, key("1", "-- makase:1.0")).unwrap();
         tighten(&paths);
         assert_eq!(last_change(&paths).unwrap().id, "1");

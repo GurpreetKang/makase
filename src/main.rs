@@ -8,12 +8,15 @@ mod apply;
 mod bind;
 mod cache;
 mod catalog;
+mod clock;
 // Only the model is given guesses.
 #[cfg(any(feature = "llama", test))]
 mod draft;
 mod fast;
 mod files;
+mod fit;
 mod grammar;
+mod guard;
 mod hints;
 mod journal;
 mod lists;
@@ -47,6 +50,7 @@ use request::Request;
 use serde_json::json;
 use setup::ModelState;
 use std::io::IsTerminal;
+use std::path::PathBuf;
 use std::time::Instant;
 use system::{words, Paths, RealSystem, System};
 
@@ -141,14 +145,57 @@ pub fn grammar_for(wire: u32, lists: &Lists) -> StaticGrammar {
     StaticGrammar::of(wire, lists, &|_| true)
 }
 
+/// Why a request has no actions.
+enum Failed {
+    /// The model could not run.
+    Model(String),
+    /// Its reply was not in the reply form. This is the reply.
+    Reply(String, String, model::Timing),
+    /// What the request asks for is refused, and this says why.
+    Refused(String, model::Timing),
+}
+
+/// What a request asks for, read by the model and settled against its words.
+/// `here` says which programs this machine has, and `dirs` where it has them.
+fn understand(typed: &str, model: &Model, lists: &Lists, grammar: &StaticGrammar, here: &dyn Fn(&str) -> bool, dirs: &[PathBuf]) -> Result<(Vec<Action>, model::Timing), Failed> {
+    let one = |typed: &str| -> Result<(Request, Vec<Action>, model::Timing), Failed> {
+        let request = Request::read(typed, lists, here);
+        let (reply, timing) = model.reply(lists, &grammar.for_request(&request.hints), &request.text).map_err(Failed::Model)?;
+        let actions = wire::parse_as(model.wire_version(), &reply, timing.ended != 0).map_err(|why| Failed::Reply(why, reply, timing))?;
+        let actions = request.settle(actions, dirs).map_err(|why| Failed::Refused(why, timing))?;
+        Ok((request, actions, timing))
+    };
+    let (request, actions, mut timing) = one(typed)?;
+    let Some(parts) = request.left_out(&actions) else { return Ok((actions, timing)) };
+    let mut replies = Vec::new();
+    for part in parts {
+        let actions = match one(&part) {
+            Ok((_, actions, more)) => {
+                timing.add(&more);
+                Some(actions)
+            }
+            Err(Failed::Model(why)) => return Err(Failed::Model(why)),
+            Err(_) => None,
+        };
+        replies.push((part, actions));
+    }
+    Ok((request.together(actions, replies), timing))
+}
+
 /// One request through the model and the planner. Returns the event that
 /// goes to the box. A plan is saved on the way, as the one on screen.
 fn answer(request: &str, model: &Model, lists: &Lists, grammar: &StaticGrammar, catalog: &Catalog, sys: &dyn System) -> Result<(serde_json::Value, model::Timing), String> {
     let dirs = Paths::from_env()?.app_dirs;
-    let request = Request::read(request, lists, &|name| bind::is_here(name, &dirs));
-    let (reply, timing) = model.reply(lists, &grammar.for_request(&request.hints), &request.text)?;
-    let actions = request.settle(wire::parse_as(model.wire_version(), &reply, timing.ended != 0)?, &dirs)?;
-    Ok((outcome(&actions, catalog, sys)?, timing))
+    // The model knows minutes and no time of day.
+    let request = clock::now().map_or_else(|| request.to_string(), |now| clock::as_minutes(request, now));
+    let (actions, timing) = match understand(&request, model, lists, grammar, &|name| bind::is_here(name, &dirs), &dirs) {
+        Ok(understood) => understood,
+        Err(Failed::Model(why) | Failed::Reply(why, ..) | Failed::Refused(why, _)) => return Err(why),
+    };
+    match fit::fit(&request, actions, catalog) {
+        Ok(actions) => Ok((outcome(&actions, catalog, sys)?, timing)),
+        Err(why) => Ok((json!({ "event": "handoff", "reason": why }), timing)),
+    }
 }
 
 /// The event for a request that needs no model, or `None` when the model
@@ -528,17 +575,13 @@ fn eval(file: &str) -> Result<(), String> {
         let (reply, timing) = match fast::for_machine(&typed, &lists, &|_| true) {
             Some(actions) => (wire::render(&actions), model::Timing::default()),
             None => {
-                let request = Request::read(&typed, &lists, &|_| false);
-                let grammar = StaticGrammar::of(model.wire_version(), &lists, &|_| true).for_request(&request.hints);
-                let (reply, timing) = model.reply(&lists, &grammar, &request.text)?;
-                let reply = match wire::parse_as(model.wire_version(), &reply, timing.ended != 0) {
-                    Ok(actions) => match request.settle(actions, &[]) {
-                        Ok(actions) => wire::render(&actions),
-                        Err(why) => json!({ "refused": why }).to_string(),
-                    },
-                    Err(_) => reply,
-                };
-                (reply, timing)
+                let grammar = StaticGrammar::of(model.wire_version(), &lists, &|_| true);
+                match understand(&typed, &model, &lists, &grammar, &|_| false, &[]) {
+                    Ok((actions, timing)) => (wire::render(&actions), timing),
+                    Err(Failed::Refused(why, timing)) => (json!({ "refused": why }).to_string(), timing),
+                    Err(Failed::Reply(_, reply, timing)) => (reply, timing),
+                    Err(Failed::Model(why)) => return Err(why),
+                }
             }
         };
         println!(
@@ -655,8 +698,15 @@ fn apply_plan(id: &str, sys: &dyn System) -> Result<(), String> {
     // again. The command list is the kept one while the scripts it was read
     // from are unchanged, and Omarchy's own answer when they are not.
     let catalog = lists::read(sys, &paths, &Sources::from_env(&paths))?.catalog;
-    let Outcome::Plan(plan) = plan::build(&saved.id, &saved.actions(), &catalog, sys, &paths)? else {
-        return Err("there is nothing to apply".into());
+    let plan = match plan::build(&saved.id, &saved.actions(), &catalog, sys, &paths)? {
+        Outcome::Plan(plan) => plan,
+        // Muted by hand since the preview, for one. There is nothing left to do.
+        Outcome::Question(text) => {
+            plan::discard(&paths, id);
+            tell(json!({ "event": "question", "text": text }));
+            return Ok(());
+        }
+        Outcome::Handoff(_) => return Err("there is nothing to apply".into()),
     };
     // The plan is built again against the desktop as it is now. If a key got
     // bound, a file moved or a setting changed since the preview, the user

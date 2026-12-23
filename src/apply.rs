@@ -2,6 +2,7 @@
 
 use crate::action::Action;
 use crate::files;
+use crate::fit;
 use crate::journal::{self, Entry, Undo};
 use crate::lua;
 use crate::plan::{Plan, Step};
@@ -224,9 +225,12 @@ fn edit_lines(edits: &[LineEdit], sys: &dyn System) -> Result<Landed, String> {
         reload_hyprland(sys);
         return Err(why);
     }
-    let note = known
-        .first()
-        .map(|error| format!("Your Hyprland config already had an error in it, which can keep this from working: {}", error.chars().take(200).collect::<String>()));
+    let note = known.first().map(|error| {
+        format!(
+            "Your Hyprland config already had an error in it, which can keep this from working: {}",
+            error.chars().take(200).collect::<String>()
+        )
+    });
     Ok(Landed { undo, note })
 }
 
@@ -271,6 +275,14 @@ fn add_line(path: std::path::PathBuf, lua: &str, tag: &str, sys: &dyn System) ->
 /// were made.
 fn run_step(step: &Step, tag: &str, sys: &dyn System, paths: &Paths) -> Result<Landed, String> {
     match &step.action {
+        // Already the way it should be, or one flip away from it.
+        Action::Cmd { argv } if fit::mute(argv).is_some() => {
+            if step.runs.is_empty() {
+                return Ok(Landed::default());
+            }
+            omarchy(sys, &step.runs)?;
+            Ok(vec![Undo::Run { argv: step.runs.clone() }].into())
+        }
         Action::Cmd { argv } => {
             let rule = policy::find(argv).ok_or("that command is no longer allowed")?;
             policy::check(rule, argv)?;
@@ -526,6 +538,35 @@ mod tests {
 
     fn plan_46(id: &str, actions: &[Action], sys: &FakeSystem, paths: &Paths) -> Plan {
         plan_on(include_str!("../tests/fixtures/commands-4.6.0.json"), id, actions, sys, paths)
+    }
+
+    #[test]
+    fn a_dock_that_was_always_there_comes_back_that_way() {
+        let (sys, paths) = (FakeSystem::default(), temp_paths());
+        sys.reply("omarchy dock visibility", "always\n");
+        let done = apply(&plan_46("v1", &[cmd("dock visibility off")], &sys, &paths), &sys, &paths).unwrap();
+        assert!(done.undoable && sys.ran("omarchy dock visibility off"));
+        undo(&sys, &paths).unwrap();
+        assert!(sys.ran("omarchy dock visibility always"));
+    }
+
+    #[test]
+    fn muting_flips_it_once_and_undo_flips_it_back() {
+        let (sys, paths) = (FakeSystem::default(), temp_paths());
+        let flips = || sys.calls.borrow().iter().filter(|line| *line == "omarchy audio input mute").count();
+        sys.reply("wpctl get-volume @DEFAULT_AUDIO_SOURCE@", "Volume: 0.40\n");
+        assert!(apply(&plan_46("m1", &[cmd("audio input muted on")], &sys, &paths), &sys, &paths).unwrap().undoable);
+        assert_eq!(flips(), 1);
+        undo(&sys, &paths).unwrap();
+        assert_eq!(flips(), 2);
+
+        // Muted already, so only the other change is made and undone.
+        sys.reply("wpctl get-volume @DEFAULT_AUDIO_SOURCE@", "Volume: 0.40 [MUTED]\n");
+        let plan = plan_46("m2", &[cmd("audio input muted on"), cmd("toggle nightlight")], &sys, &paths);
+        assert!(apply(&plan, &sys, &paths).unwrap().undoable);
+        undo(&sys, &paths).unwrap();
+        assert_eq!(flips(), 2);
+        assert_eq!(sys.calls.borrow().iter().filter(|line| *line == "omarchy toggle nightlight").count(), 2);
     }
 
     #[test]
