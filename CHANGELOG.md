@@ -22,7 +22,7 @@ What it does:
 - A line in the undo history that a crash damaged costs that line and not the whole history.
 - `XDG_CONFIG_HOME` and the like count as not set when they are empty.
 
-The words are checked after the model has replied, so nothing was trained again. Of the 752 written test requests this misses 3, the same as 0.4.3. The model is the one from 0.4.0, so an update from 0.4 downloads nothing. On that laptop this version muted and unmuted the microphone and the speakers, kept the dock in view and hid it again, set gaps, border and rounding in one request, and turned on the night light. Undo put each of them back. That ran from a terminal, beside the installed 0.4.3. The update itself has not run on a real desktop yet, and nobody has typed into the text box of any 0.4 on one.
+The words are checked after the model has replied, so nothing was trained again. Of the 752 written test requests this misses 3, the same as 0.4.3. The model is the one from 0.4.0, so an update from 0.4 downloads nothing. On that laptop this version muted and unmuted the microphone and the speakers, kept the dock in view and hid it again, set gaps, border and rounding in one request, and turned on the night light. Undo put each of them back. That ran from a terminal, beside the installed 0.4.3. After the release the laptop went from 0.4.3 to 0.4.4 with `omarchy plugin update`, and `makase doctor` passes there. Nobody has typed into the text box of any 0.4 on a real desktop yet.
 
 ## 0.4.3
 

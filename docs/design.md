@@ -23,7 +23,7 @@ Early. The binary, the model and the training pipeline work and are tested. Vers
 
 0.4.0 to 0.4.3 went out without an update on that laptop, which was offline on the day of all four releases. A build of 0.4.0 ran there earlier from a folder beside the installed release. It came back on the evening of the 0.4.3 release, by then on Omarchy 4.6.1, and went from 0.3.2 to 0.4.3 with `omarchy plugin update`. Setup downloaded the 0.4 model, `makase doctor` passed, and 13 test requests got the right plan or the right refusal. Nobody has typed into the 0.4 text box on a real desktop yet.
 
-0.4.4 ran on that laptop before its release, from a folder beside the installed 0.4.3. See [what ran on 4.6.1](#checked-on-a-real-omarchy-461-laptop). The update to it has not run there.
+0.4.4 ran on that laptop before its release, from a folder beside the installed 0.4.3. See [what ran on 4.6.1](#checked-on-a-real-omarchy-461-laptop). The update to it ran there right after the release.
 
 0.4.2 is a first try at Omarchy A, the port to Apple tablets and phones. It has run against a stand-in for the port and on no device. See [Omarchy A](#omarchy-a).
 
@@ -662,10 +662,11 @@ The x86-64 build of 0.4.4 from CI, run by a script from a terminal. The laptop h
 - "Gaps 12, border 3 and rounding 8" wrote four lines in 634 ms, and Hyprland reported all four values. After the undo `looknfeel.lua` was the same as before.
 - "Turn on the night light" with `hyprsunset` not running. 0.4.4 came back after 498 ms with `hyprsunset` left running, and undo turned the night light off. 0.4.3 had not come back after 15 seconds, when the script stopped it, though the night light was on.
 - `shell.json` was the same before and after the whole run.
+- The update from 0.4.3 to 0.4.4 with `omarchy plugin update --yes`, after the release. The plugin was at the release's commit with the release's binary, and the command link gave 0.4.4. The model file, `bindings.lua` and `shell.json` were the same as before. `makase doctor` and `omarchy plugin validate` passed, and six requests got the right plan or the right reply.
 
 ## Not checked yet
 
-The update from 0.4.3 to 0.4.4 has not run on a desktop. The error note for a Hyprland config that was broken before, and `makase undo` right after an install, are tested against a fake only.
+The error note for a Hyprland config that was broken before, and `makase undo` right after an install, are tested against a fake only.
 
 1. The 0.4 text box with a person typing. `tools/check-plugin.py` reads the QML and `tools/update-rehearsal.sh` drives the session, and the box loaded on the laptop. Nobody has typed into it, watched a plan appear under the text or pressed Enter on one, because the laptop was locked during every trial and offline when 0.4.0 and 0.4.1 went out. Nobody has seen a slash command's listing in the box either. The longest, `/settings`, is 61 names in one wrapped paragraph.
 2. The updates to 0.4.0, 0.4.1 and 0.4.2 on a real desktop. The one from 0.3.2 straight to 0.4.3 ran there, with the download of the 0.4 model.
