@@ -31,6 +31,16 @@ Item {
   property string headline: ""
   property string detail: ""
   property string replaces: ""
+  // Why the plan on screen may not be what was meant.
+  property string doubt: ""
+  // Where to find something Makase does not do: menus, keys and pages of the
+  // manual. `held` waits for Enter while the text is still being typed.
+  property var found: []
+  property var held: []
+  property int chosen: -1
+  // The plan applied last, while the box stays open. "A bit more" goes on
+  // from it.
+  property string lastApplied: ""
   property string hint: ""
   property bool failed: false
   property bool risky: false
@@ -88,6 +98,10 @@ Item {
     root.headline = ""
     root.detail = ""
     root.replaces = ""
+    root.doubt = ""
+    root.found = []
+    root.held = []
+    root.chosen = -1
     root.hint = ""
     root.failed = false
     root.risky = false
@@ -111,6 +125,7 @@ Item {
     root.forgetPreview()
     root.reset()
     root.pending = ""
+    root.lastApplied = ""
     input.text = ""
     root.opened = true
     root.sessionFailed = false
@@ -153,7 +168,9 @@ Item {
     root.previewing = preview === true
     // The binary reads 400 characters of a request. The cut here keeps the
     // line under the 16 KB a session reads, whatever was pasted.
-    const line = JSON.stringify({ op: "ask", seq: root.requestSeq, text: String(text).replace(/[\r\n]+/g, " ").slice(0, 2000) }) + "\n"
+    const ask = { op: "ask", seq: root.requestSeq, text: String(text).replace(/[\r\n]+/g, " ").slice(0, 2000) }
+    if (root.lastApplied !== "") ask.after = root.lastApplied
+    const line = JSON.stringify(ask) + "\n"
     // Most answers are back before "Thinking" could be read. It shows only
     // for one that takes longer, and never for a preview nobody asked for.
     if (!root.previewing) busyTimer.restart()
@@ -200,6 +217,11 @@ Item {
         return
       }
       if (event.event === "proposal") {
+        root.handle(line)
+        root.held = root.found
+        root.found = []
+      } else if (event.event === "question" && event.kind === "answer" && !event.found) {
+        // An answer changes nothing, so it need not wait for Enter.
         root.handle(line)
       } else if (event.event === "question" || event.event === "handoff") {
         root.previewLine = line
@@ -259,10 +281,26 @@ Item {
     root.detail = ""
     root.replaces = ""
     root.failed = isError
-    root.hint = strings.t("hint.close")
+    root.hint = strings.t(root.found.some(function(row) { return !!row.open }) ? "hint.found" : "hint.close")
+  }
+
+  // Moves through the rows that open something. A key has nothing to open.
+  function choose(step) {
+    let at = root.chosen
+    do { at += step } while (at >= 0 && at < root.found.length && !root.found[at].open)
+    if (at >= -1 && at < root.found.length) root.chosen = at
+    return root.found.length > 0
+  }
+
+  function openRow(row) {
+    if (row && row.open) root.run(["open", String(row.open)], strings.t("opening"))
   }
 
   function submit() {
+    if (root.chosen >= 0 && root.chosen < root.found.length) {
+      root.openRow(root.found[root.chosen])
+      return
+    }
     const text = input.text.trim()
     const now = Date.now()
     const sinceEnter = now - root.enterAt
@@ -292,10 +330,13 @@ Item {
       const first = root.previewForText !== ""
       const unread = now - root.planShownAt < 400
       root.previewForText = ""
+      if (first && root.held.length > 0) root.found = root.held
       if (unread || root.risky && (first || sinceEnter < 400)) return
+      root.lastApplied = root.planId
       root.run(["apply", root.planId], strings.t("applying"))
     } else if (root.isUndo(text)) {
       root.forgetPreview()
+      root.lastApplied = ""
       root.run(["undo"], strings.t("thinking"))
     } else if (text) {
       // The preview already has the answer to this text.
@@ -321,6 +362,8 @@ Item {
     try { event = JSON.parse(line) } catch (e) { return }
     if (!event || typeof event.event !== "string") return
     root.gotEvent = true
+    root.found = Array.isArray(event.found) ? event.found.slice(0, 5) : []
+    root.chosen = -1
 
     if (event.event === "proposal") {
       root.phase = "proposal"
@@ -334,7 +377,12 @@ Item {
       root.risky = event.tier === "confirm"
       // `changed` marks a plan that takes the place of the one Enter was
       // pressed on, because the desktop moved on in between.
-      root.hint = (event.changed ? strings.t("hint.changed") + " " : "") + strings.t(root.risky ? "hint.confirm" : "hint.apply")
+      root.doubt = event.unsure === "guess" ? strings.t("doubt.guess")
+        : event.unsure === "not" ? strings.t("doubt.not")
+        : event.unsure === "left" ? strings.t("doubt.left").arg(String(event.left || "")) : ""
+      root.hint = (event.changed ? strings.t("hint.changed") + " " : "")
+        + strings.t(root.doubt !== "" ? "hint.doubt" : root.risky ? "hint.confirm" : "hint.apply")
+        + (event.shortcut ? " " + strings.t("hint.key").arg(String(event.shortcut)) : "")
     } else if (event.event === "applied") {
       input.text = ""
       root.note(strings.t(event.undoable ? "applied" : "applied.noUndo") + (event.note ? " " + String(event.note) : ""), false)
@@ -363,6 +411,8 @@ Item {
         ? strings.t("setup.checking")
         : strings.t("setup.downloading").arg(root.megabytes(done)).arg(root.megabytes(total))
       root.hint = strings.t("setup.hint")
+    } else if (event.event === "opened") {
+      root.dismiss()
     } else if (event.event === "ready") {
       root.modelReady = true
     } else if (event.event === "error") {
@@ -534,8 +584,36 @@ Item {
           // A held key repeats. Only the press itself counts as Enter, so
           // holding it cannot ask, confirm and apply in one go.
           Keys.onPressed: function(event) {
+            if ((event.key === Qt.Key_Down || event.key === Qt.Key_Up) && root.choose(event.key === Qt.Key_Down ? 1 : -1)) {
+              event.accepted = true
+              return
+            }
             if (event.isAutoRepeat && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) event.accepted = true
           }
+        }
+
+        // What can be typed, while nothing is.
+        Text {
+          visible: root.phase === "input" && input.text === ""
+          width: parent.width
+          textFormat: Text.PlainText
+          text: strings.t("examples")
+          color: root.foreground
+          opacity: 0.5
+          font.family: Style.font.family
+          font.pixelSize: Style.font.body
+          wrapMode: Text.Wrap
+        }
+
+        Text {
+          visible: root.doubt !== ""
+          width: parent.width
+          textFormat: Text.PlainText
+          text: root.doubt
+          color: root.caution
+          font.family: Style.font.family
+          font.pixelSize: Style.font.body
+          wrapMode: Text.Wrap
         }
 
         Text {
@@ -586,6 +664,71 @@ Item {
           font.family: Style.font.family
           font.pixelSize: Style.font.body
           wrapMode: Text.Wrap
+        }
+
+        Column {
+          visible: root.found.length > 0
+          width: parent.width
+          spacing: Style.space(2)
+
+          Text {
+            width: parent.width
+            textFormat: Text.PlainText
+            text: strings.t("found")
+            color: root.foreground
+            opacity: 0.7
+            font.family: Style.font.family
+            font.pixelSize: Style.font.body
+          }
+
+          Repeater {
+            model: root.found
+
+            Rectangle {
+              id: row
+              required property var modelData
+              required property int index
+              width: parent.width
+              height: rowText.implicitHeight + Style.space(8)
+              radius: Style.cornerRadius
+              color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, root.chosen === row.index ? 0.15 : 0)
+
+              Text {
+                id: rowText
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.left: parent.left
+                anchors.right: rowWhere.left
+                anchors.leftMargin: Style.space(8)
+                anchors.rightMargin: Style.space(12)
+                textFormat: Text.PlainText
+                text: String(row.modelData.title || "")
+                color: root.foreground
+                font.family: Style.font.family
+                font.pixelSize: Style.font.body
+                elide: Text.ElideRight
+              }
+
+              Text {
+                id: rowWhere
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.right: parent.right
+                anchors.rightMargin: Style.space(8)
+                textFormat: Text.PlainText
+                text: row.modelData.keys ? String(row.modelData.keys)
+                  : strings.t(row.modelData.place === "manual" ? "found.manual" : "found.menu")
+                color: root.foreground
+                opacity: 0.6
+                font.family: Style.font.family
+                font.pixelSize: Style.font.body
+              }
+
+              MouseArea {
+                anchors.fill: parent
+                enabled: !!row.modelData.open
+                onClicked: root.openRow(row.modelData)
+              }
+            }
+          }
         }
 
         Text {

@@ -10,6 +10,7 @@ the binary's part, so nothing is ever applied.
 """
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -48,6 +49,8 @@ class Box:
         self.view.show()
         self.view.requestActivate()
         self.root = self.view.rootObject()
+        strings = next(child for child in self.root.findChildren(QObject) if child.metaObject().indexOfProperty("table") >= 0)
+        strings.setProperty("table", json.loads((here.parent.parent / "plugin/i18n/en.json").read_text()))
         self.call("open", "")
         QTest.qWait(30)
         found = [child for child in self.root.findChildren(QObject) if child.metaObject().indexOfProperty("runs") >= 0]
@@ -250,6 +253,121 @@ class BoxTest(unittest.TestCase):
         self.box.enter()
         self.box.finish({"event": "applied", "summary": "Lock", "undoable": True, "note": "An old error is in the way."})
         self.assertEqual(self.box.root.property("headline"), done + " An old error is in the way.")
+
+    ROWS = [
+        {"place": "key", "title": "Network", "keys": "SUPER CTRL + N"},
+        {"place": "menu", "title": "Setup > Wi-Fi", "open": "menu:setup"},
+        {"place": "manual", "title": "Networking", "open": "manual:networking"},
+    ]
+
+    def reply(self, event):
+        self.box.call("handleSession", json.dumps({**event, "seq": self.box.asked[-1]["seq"]}))
+
+    def see(self, name):
+        return plain(self.box.root.property(name))
+
+    def test_a_guess_says_so_and_takes_two(self):
+        self.box.type("lock it")
+        QTest.qWait(PAUSE)
+        self.box.answer("confirm", unsure="guess", found=self.ROWS)
+        self.assertIn("Not sure", self.see("doubt"))
+        # Rows wait for Enter, as the words may not be finished.
+        self.assertEqual(len(self.see("found")), 0)
+        QTest.qWait(READ)
+        self.box.enter()
+        self.assertEqual((self.box.ran, len(self.see("found"))), ([], 3))
+        QTest.qWait(READ)
+        self.box.enter()
+        self.assertEqual(self.box.ran, ["apply ab12"])
+
+    def test_a_plan_names_the_part_it_leaves_out(self):
+        self.box.type("lock it")
+        QTest.qWait(PAUSE)
+        self.box.answer("confirm", unsure="left", left="dim it")
+        self.assertIn('"dim it"', self.see("doubt"))
+        self.box.type("x")
+        self.assertEqual(self.see("doubt"), "")
+
+    def test_a_plan_from_an_older_binary_has_no_doubt(self):
+        self.previewed("apply")
+        self.assertEqual((self.see("doubt"), len(self.see("found"))), ("", 0))
+
+    def test_an_answer_is_shown_while_typing_and_a_question_is_not(self):
+        self.box.type("is blur on")
+        QTest.qWait(PAUSE)
+        self.reply({"event": "question", "kind": "answer", "text": "Blur is on."})
+        self.assertEqual((self.see("phase"), self.see("headline")), ("note", "Blur is on."))
+        self.setUp()
+        self.box.type("make it")
+        QTest.qWait(PAUSE)
+        self.reply({"event": "question", "text": "Which theme?"})
+        self.assertEqual(self.see("phase"), "input")
+        self.box.enter()
+        self.assertEqual(self.see("headline"), "Which theme?")
+
+    def refused(self):
+        self.box.type("turn wifi off")
+        QTest.qWait(PAUSE)
+        self.reply({"event": "handoff", "reason": "No command for that.", "found": self.ROWS})
+        self.assertEqual(self.see("phase"), "input")
+        self.box.enter()
+        self.assertEqual((self.see("headline"), len(self.see("found"))), ("No command for that.", 3))
+
+    def test_down_and_enter_open_a_row_and_step_over_a_key(self):
+        self.refused()
+        self.box.key(Qt.Key.Key_Down)
+        self.assertEqual(self.see("chosen"), 1)
+        self.box.key(Qt.Key.Key_Down)
+        self.box.key(Qt.Key.Key_Down)
+        self.assertEqual(self.see("chosen"), 2)
+        self.box.key(Qt.Key.Key_Up)
+        self.box.enter()
+        self.assertEqual(self.box.ran, ["open menu:setup"])
+        self.box.finish({"event": "opened"})
+        self.assertFalse(self.see("opened"))
+
+    def test_up_leaves_the_rows_and_typing_drops_them(self):
+        self.refused()
+        self.box.key(Qt.Key.Key_Down)
+        self.box.key(Qt.Key.Key_Up)
+        self.assertEqual(self.see("chosen"), -1)
+        self.box.type("x")
+        self.assertEqual(len(self.see("found")), 0)
+        self.box.key(Qt.Key.Key_Down)
+        self.assertEqual(self.see("chosen"), -1)
+        self.assertEqual(self.box.ran, [])
+
+    def test_the_next_request_says_what_was_applied_before_it(self):
+        self.previewed("apply")
+        self.assertNotIn("after", self.box.asked[-1])
+        self.box.enter()
+        self.box.finish({"event": "applied", "summary": "Lock", "undoable": True})
+        self.box.type("a bit more")
+        QTest.qWait(PAUSE)
+        self.assertEqual((self.box.asked[-1]["text"], self.box.asked[-1]["after"]), ("a bit more", "ab12"))
+        # Reversed, there is nothing to go on from.
+        self.reply({"event": "question", "text": "What?"})
+        for _ in range(10):
+            self.box.key(Qt.Key.Key_Backspace)
+        self.box.type("undo")
+        self.box.enter()
+        self.box.finish({"event": "undone", "summary": "Lock"})
+        self.box.type("a bit more")
+        QTest.qWait(PAUSE)
+        self.assertNotIn("after", self.box.asked[-1])
+
+    def test_a_key_that_does_the_same_is_named(self):
+        self.box.type("lock it")
+        QTest.qWait(PAUSE)
+        self.box.answer(shortcut="SUPER CTRL + L")
+        self.assertIn("SUPER CTRL + L", self.see("hint"))
+
+    def test_every_text_the_box_asks_for_is_there(self):
+        source = (here.parent.parent / "plugin/ui/Makase.qml").read_text()
+        table = json.loads((here.parent.parent / "plugin/i18n/en.json").read_text())
+        asked = {name for call in re.findall(r"strings\.t\((.*)", source) for name in re.findall(r'"([a-z]+(?:\.[a-zA-Z]+)*)"', call)}
+        self.assertEqual(sorted(asked - set(table) - {"guess", "not", "left", "manual"}), [])
+        self.assertEqual(sorted(set(table) - asked), [])
 
     def test_a_refusal_is_shown_and_nothing_is_applied(self):
         self.box.type("volume 250")

@@ -663,8 +663,9 @@ impl Desktop<'_> {
             Fonts => format!("{} fonts are installed: {}.", self.lists.fonts.len(), self.lists.fonts.join(", ")),
             Font => format!("The font is {}.", self.says("font current")?),
             TextSize => {
-                let line = self.says("display text size")?;
-                let size: String = line.strip_prefix("text size:")?.chars().filter(char::is_ascii_digit).collect();
+                // The lines below it are about GTK and the terminal.
+                let text = self.run("omarchy", "display text size")?;
+                let size: String = text.lines().next()?.strip_prefix("text size:")?.chars().filter(char::is_ascii_digit).collect();
                 if size.is_empty() {
                     return None;
                 }
@@ -909,7 +910,10 @@ mod tests {
             ("omarchy theme current", "Tokyo Night\n"),
             ("omarchy font current", "JetBrainsMono Nerd Font\n"),
             ("omarchy theme bg current", "Sunset Lake\n"),
-            ("omarchy display text size", "text size: 12 (default) px\n"),
+            (
+                "omarchy display text size",
+                "text size: 12 (default) px\ngtk text-scaling-factor: 1.0\nterminal font: 9 pt\n",
+            ),
             ("omarchy bar position", "top\n"),
             ("omarchy bar background", "none\n"),
             ("omarchy dock position", "bottom\n"),

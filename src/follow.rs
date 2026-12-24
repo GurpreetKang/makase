@@ -1,0 +1,253 @@
+//! "A bit more", "no, the left" and "make it 12", right after a change.
+//!
+//! The model reads each request on its own and has no way to know what "it"
+//! is. The box says which plan it applied last, and while it stays open these
+//! few ways to go on from there are read here, from the words alone. Anything
+//! else is a request like any other.
+
+use crate::action::Action;
+use crate::policy;
+use crate::settings::{self, Kind};
+use crate::switch;
+
+#[derive(Debug, PartialEq)]
+pub enum Follow {
+    Actions(Vec<Action>),
+    /// Words to read.
+    Say(&'static str),
+}
+
+const BACK: &str = "To reverse the last change, type undo.";
+
+/// Words in front of what is meant, and behind it.
+const LEADS: &[&str] = &["no", "ok", "okay", "but", "actually", "and", "now", "hmm", "wait", "please", "even", "just", "then", "yes"];
+const TAILS: &[&str] = &["please", "instead", "then", "now", "rather"];
+
+fn bare(text: &str) -> Vec<String> {
+    let text = text.to_lowercase().replace('\u{2019}', "'");
+    let edge = |c: char| ",.!?;:\"".contains(c);
+    let mut said: Vec<String> = text
+        .split_whitespace()
+        .map(|word| word.trim_matches(edge).to_string())
+        .filter(|word| !word.is_empty())
+        .collect();
+    while said.len() > 1 && LEADS.contains(&said[0].as_str()) {
+        said.remove(0);
+    }
+    while said.len() > 1 && said.last().is_some_and(|word| TAILS.contains(&word.as_str())) {
+        said.pop();
+    }
+    said
+}
+
+/// The pairs a value turns into when it goes the other way.
+const WAYS: &[(&str, &str)] = &[("up", "down"), ("raise", "lower"), ("+10%", "10%-")];
+const SIDES: &[&str] = &["top", "bottom", "left", "right"];
+
+/// `value` one step on in the same way, or back. `None` for one that is
+/// no step.
+fn stepped(value: &str, on: bool) -> Option<String> {
+    let first = value.split(' ').next().unwrap_or("");
+    let (up, down) = WAYS.iter().find(|(up, down)| first == *up || first == *down)?;
+    let turned = if first == *up { down } else { up };
+    Some(value.replacen(first, if on { first } else { turned }, 1))
+}
+
+fn turned(value: &str) -> Option<&'static str> {
+    match value {
+        "on" => Some("off"),
+        "off" => Some("on"),
+        _ => None,
+    }
+}
+
+/// `action` with another last word, if the rules allow it.
+fn with(action: &Action, value: &str) -> Option<Action> {
+    match action {
+        Action::Cmd { argv } => {
+            let rule = policy::find(argv)?;
+            let mut argv = argv.clone();
+            *argv.last_mut()? = value.to_string();
+            (argv.len() > rule.prefix.len() && policy::check(rule, &argv).is_ok()).then_some(Action::Cmd { argv })
+        }
+        Action::Set { key, .. } => {
+            let setting = settings::find(key)?;
+            settings::check(setting, value).ok()?;
+            Some(Action::Set {
+                key: key.clone(),
+                to: value.to_string(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn value(action: &Action) -> Option<&str> {
+    match action {
+        Action::Cmd { argv } => argv.last().map(String::as_str),
+        Action::Set { to, .. } => Some(to),
+        _ => None,
+    }
+}
+
+/// Every action changed the same way, or none.
+fn all(last: &[Action], change: impl Fn(&Action) -> Option<Action>) -> Option<Follow> {
+    last.iter().map(change).collect::<Option<Vec<Action>>>().map(Follow::Actions)
+}
+
+/// A number as this action takes it: `40` is `40%` for the volume.
+fn numbered(action: &Action, said: &str) -> Option<Action> {
+    let digits = said.trim_end_matches("px").trim_end_matches('%');
+    digits.parse::<f64>().ok()?;
+    // It takes the place of a number or a step, never of a name.
+    let now = value(action)?;
+    let counts = now.chars().all(|c| c.is_ascii_digit() || "+-.%".contains(c)) || stepped(now, true).is_some();
+    if !counts || crate::request::is_reminder(action) {
+        return None;
+    }
+    let percent = format!("{digits}%");
+    match action {
+        // The volume keys of Omarchy go by steps, and the level is a setting.
+        Action::Cmd { argv } if argv[..argv.len() - 1] == ["audio", "output", "volume"] => with(
+            &Action::Set {
+                key: "audio.volume".into(),
+                to: percent.clone(),
+            },
+            &percent,
+        ),
+        Action::Set { key, .. } if settings::find(key).is_some_and(|setting| matches!(setting.kind, Kind::Percent)) => with(action, &percent),
+        Action::Set { .. } if said.ends_with('%') => with(action, said),
+        _ => with(action, digits).or_else(|| with(action, &percent)),
+    }
+}
+
+/// What `text` asks for when `last` is what was just changed.
+pub fn follow(text: &str, last: &[Action]) -> Option<Follow> {
+    let said = bare(text);
+    // Two things changed are gone on with only when they are one to the user.
+    if last.is_empty() || last.len() > 1 && crate::plan::changes(last) > 1 || said.len() > 6 {
+        return None;
+    }
+    let line = said.join(" ");
+    match line.as_str() {
+        "back to how it was" | "go back" | "put it back" | "back to normal" | "change it back" | "never mind" | "nevermind" | "back" | "i don't like it" | "i dont like it" => {
+            return Some(Follow::Say(BACK));
+        }
+        "more" | "a bit more" | "a little more" | "bit more" | "some more" | "more of that" | "further" | "a bit further" | "again" | "once more" | "one more time"
+        | "same again" | "do that again" | "do it again" | "not enough" | "keep going" => {
+            let steps = all(last, |action| with(action, &stepped(value(action)?, true)?));
+            return steps.or_else(|| {
+                let next = |action: &Action| matches!(action, Action::Cmd { argv } if ["next", "switch"].contains(&argv.last().map_or("", String::as_str)));
+                last.iter().all(next).then(|| Follow::Actions(last.to_vec()))
+            });
+        }
+        "another one" | "try another one" | "another" | "next" | "next one" | "try another" | "the next one" | "different one" | "a different one" => {
+            let next = |action: &Action| matches!(action, Action::Cmd { argv } if argv.last().is_some_and(|word| word == "next"));
+            return last.iter().all(next).then(|| Follow::Actions(last.to_vec()));
+        }
+        "less" | "a bit less" | "a little less" | "too much" | "that's too much" | "thats too much" | "not that much" | "not so much" | "back a bit" | "the other way"
+        | "other way" | "the opposite" => {
+            return all(last, |action| {
+                let now = value(action)?;
+                // On and off are not more or less of anything.
+                let flip = line.contains("other way") || line.contains("opposite");
+                with(action, &stepped(now, false).or_else(|| turned(now).filter(|_| flip).map(String::from))?)
+            });
+        }
+        _ => {}
+    }
+    // "Turn it off", "off again" and "turn that back on".
+    let small = ["turn", "it", "that", "them", "back", "again", "switch", "make"];
+    let rest: Vec<&str> = said.iter().map(String::as_str).filter(|word| !small.contains(word)).collect();
+    if let [way @ ("on" | "off")] = rest[..] {
+        return all(last, |action| {
+            if let Action::Cmd { argv } = action {
+                if let Some((switch, _)) = switch::of(argv) {
+                    return Some(Action::Cmd {
+                        argv: switch.spelled(way == "on"),
+                    });
+                }
+            }
+            turned(value(action)?)?;
+            with(action, way)
+        });
+    }
+    // "Make it 12", "actually 15", "left", "to the right side".
+    let small = [
+        "make", "it", "that", "set", "to", "the", "side", "at", "on", "try", "put", "move", "go", "with", "them", "both",
+    ];
+    let rest: Vec<&str> = said.iter().map(String::as_str).filter(|word| !small.contains(word)).collect();
+    match rest[..] {
+        [word] if word.starts_with(|c: char| c.is_ascii_digit()) => all(last, |action| numbered(action, word)),
+        [side] if SIDES.contains(&side) => all(last, |action| {
+            SIDES.contains(&value(action)?).then_some(())?;
+            with(action, side)
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cmd(line: &str) -> Action {
+        Action::Cmd {
+            argv: line.split(' ').map(String::from).collect(),
+        }
+    }
+
+    fn set(key: &str, to: &str) -> Action {
+        Action::Set { key: key.into(), to: to.into() }
+    }
+
+    #[test]
+    fn it_goes_on_from_the_last_change() {
+        for (last, text, next) in [
+            (cmd("brightness display 10%-"), "a bit more", cmd("brightness display 10%-")),
+            (cmd("brightness display 10%-"), "too much", cmd("brightness display +10%")),
+            (cmd("audio output volume lower"), "more", cmd("audio output volume lower")),
+            (cmd("audio output volume lower"), "make it 40", set("audio.volume", "40%")),
+            (cmd("audio output volume lower"), "no, the other way", cmd("audio output volume raise")),
+            (set("audio.volume", "30%"), "actually 50", set("audio.volume", "50%")),
+            (set("input.sensitivity", "up"), "again", set("input.sensitivity", "up")),
+            (set("input.sensitivity", "up 10%"), "a bit less", set("input.sensitivity", "down 10%")),
+            (cmd("display text size 14"), "make it 12", cmd("display text size 12")),
+            (cmd("display text size 14"), "13 instead", cmd("display text size 13")),
+            (cmd("bar position bottom"), "no, left", cmd("bar position left")),
+            (cmd("bar position bottom"), "now the right side", cmd("bar position right")),
+            (cmd("dock position left"), "Right instead!", cmd("dock position right")),
+            (cmd("toggle nightlight on"), "turn it off", cmd("toggle nightlight off")),
+            (cmd("audio input muted on"), "off again", cmd("audio input muted off")),
+            (cmd("bluetooth power off"), "turn it back on", cmd("bluetooth power on")),
+            (set("decoration.blur.enabled", "off"), "on", set("decoration.blur.enabled", "on")),
+            (cmd("theme bg next"), "try another one", cmd("theme bg next")),
+        ] {
+            assert_eq!(follow(text, std::slice::from_ref(&last)), Some(Follow::Actions(vec![next])), "{text}");
+        }
+        let gaps = |to: &str| vec![set("general.gaps_in", to), set("general.gaps_out", to)];
+        assert_eq!(follow("make it 12", &gaps("5")), Some(Follow::Actions(gaps("12"))));
+        assert_eq!(follow("back to how it was", &gaps("5")), Some(Follow::Say(BACK)));
+    }
+
+    #[test]
+    fn anything_else_is_a_request_of_its_own() {
+        for (last, text) in [
+            (cmd("theme set Nord"), "a bit more"),
+            (cmd("theme set Nord"), "12"),
+            (cmd("bar position top"), "off"),
+            (cmd("bar position top"), "nord"),
+            (cmd("reminder 10"), "make it 20"),
+            (cmd("display text size 14"), "make it 400"),
+            (cmd("display text size 14"), "left"),
+            (cmd("toggle nightlight on"), "turn it up"),
+            (cmd("toggle nightlight on"), "too much"),
+            (cmd("system lock"), "again"),
+            (cmd("bluetooth power off"), "turn off the bar"),
+        ] {
+            assert_eq!(follow(text, &[last]), None, "{text}");
+        }
+        assert_eq!(follow("make it 12", &[]), None);
+        assert_eq!(follow("make it 12", &[set("audio.volume", "3%"), set("decoration.rounding", "8")]), None);
+    }
+}

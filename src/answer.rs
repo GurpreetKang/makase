@@ -377,7 +377,7 @@ pub struct Desk<'a> {
 
 /// Words to read, and nothing to apply. A box from before answers shows it as
 /// it shows a question.
-fn answer(text: &str) -> Value {
+pub fn answer(text: &str) -> Value {
     json!({ "event": "question", "kind": "answer", "text": text })
 }
 
