@@ -63,7 +63,11 @@ Press `SUPER + CTRL + M` and type a request. Makase shows what it is about to do
 
 A request that starts with a slash is a command, and needs no model. `/themes`, `/fonts` and `/settings` list what there is to choose from on your machine. `/theme <name>` and `/font <name>` switch to one, with the same plan and the same Enter as any other request. `/undo` reverses the last change, and `/help` lists them all.
 
-One request can hold up to three changes, such as "tokyo night and bar at the top". If a detail is missing, Makase asks for it. If the request is outside what it does, it says so and changes nothing.
+One request can hold up to eight changes, such as "tokyo night, gaps 12 and bar at the top". If a detail is missing, Makase asks for it. After a change you can go on from it with "a bit more", "no, left" or "turn it off".
+
+You can also ask. "Is Bluetooth on" and "what theme is this" are answered from your desktop as it is now, and "how do I take a screenshot" with the key.
+
+A small model writes the nearest thing it knows, also when that is not what you meant. When it is not sure, the box says so above the plan and takes a second Enter. If the request is outside what Makase does, it says so, changes nothing, and lists where to look: a key, a menu or a page of the Omarchy manual. Down and Enter open one.
 
 It also works from a terminal.
 
@@ -119,10 +123,11 @@ cargo test          # no model needed
 
 ## Status
 
-Version 0.4.4. Early, and tested as far as one person can test it. Install, the model download, plans, apply, undo and remove all ran on a real Omarchy 4.5.0 laptop, and so did every update from 0.2.1 to 0.3.2. The updates from 0.3.2 to 0.4.3 and from there to 0.4.4 ran there too, on Omarchy 4.6.1. 0.4.4 ran on that laptop from a terminal, where it applied and undid changes to the sound, the dock, the windows and the night light. The updates to 0.4.0, 0.4.1 and 0.4.2 have run only as a rehearsal on the build machine, and nobody has typed into the new text box on a real desktop yet.
+Version 0.5.0. Early, and tested as far as one person can test it. Install, the model download, plans, apply, undo and remove all ran on a real Omarchy 4.5.0 laptop, and so did every update from 0.2.1 to 0.3.2. The updates from 0.3.2 to 0.4.3 and from there to 0.4.4 ran there too, on Omarchy 4.6.1. 0.5.0 ran on Omarchy 4.6.2 in a virtual machine, where it was updated from 0.4.4, opened with its key and typed into. [The design notes](docs/design.md#typed-into-on-omarchy-462-in-a-virtual-machine) list what it did there. No person has typed into it on a computer of their own yet.
 
 0.4.2 adds a first try at [Omarchy A](https://github.com/OrchardLinux/omarchy-a), the port of Omarchy to Apple tablets and phones, written by Tom Ballard. It has run against a stand-in for that port and never on a device. [The design notes](docs/design.md#omarchy-a) say what it needs from the port.
 
+- On 150 requests from Omarchy's public discussions, sealed until the work was done, 0.5.0 showed a wrong plan and no sign of doubt for 12, where 0.4.4 did for 103. Most of them ask for things Makase cannot do.
 - Makase gets all 840 requests built on app names the model never saw in training right. Across the five hand-written tests it misses 3 to 5 of 752, depending on the processor. [The model card](https://huggingface.co/thecsguy/makase-v2-GGUF) has every score and the known misses.
 - On a 2021 laptop with an i7-1185G7 a request takes 30 to 90 ms in the text box, which keeps the model loaded while it is open. As a process of its own it takes about 76 ms, where 0.3.2 took about 164 ms. The name of a theme or font alone takes under a millisecond.
 - The model's most common miss is binding a key to something it has never heard of. A site it does not know comes back as an app. A program it does not know is taken for a window app unless you say terminal, and Makase reads the program's desktop entry on your machine to settle that. With no entry the guess stands, and the plan shows it before anything changes.

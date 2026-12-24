@@ -43,7 +43,9 @@ Press `SUPER + CTRL + M` and type a request. Makase shows what it is about to do
 
 A request that starts with a slash is a command, and needs no model. `/themes`, `/fonts` and `/settings` list what there is to choose from on your machine. `/theme <name>` and `/font <name>` switch to one, with the same plan and the same Enter as any other request. `/undo` reverses the last change, and `/help` lists them all.
 
-One request can hold up to three changes, such as "tokyo night and bar at the top". If a detail is missing, Makase asks for it. If the request is outside what it does, it says so and changes nothing.
+One request can hold up to eight changes, such as "tokyo night, gaps 12 and bar at the top". If a detail is missing, Makase asks for it. After a change you can go on from it with "a bit more" or "turn it off".
+
+You can also ask "is Bluetooth on" or "how do I take a screenshot". When Makase is not sure what you meant, it says so above the plan and takes a second Enter. What it cannot do it says, and it lists where to look: a key, a menu or a page of the Omarchy manual.
 
 It can change themes, fonts, backgrounds, the bar and the dock, gaps and borders, pointer and keyboard settings, volume and brightness, keybindings, apps that start at login, and anything in the Omarchy menu. `makase policy` prints the full list.
 

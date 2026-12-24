@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.5.0
+
+Makase tells you when it is guessing, answers questions about your desktop, and shows where to look for what it cannot do.
+
+When it is not sure:
+
+- A plan that may not be what you meant says so above the plan, "Not sure that is what you meant. The closest plan is:", and takes a second Enter. The model always writes the nearest thing it knows. Now Makase looks at how sure it was of it.
+- "Don't dim the screen" and "stop hiding the bar" are read for the "don't" and the "stop". A plan that would do what you asked it not to do says so.
+- When one part of a request has no plan, the box names the part that is left out.
+- A question or a refusal that is only a guess says that too. "That font is not installed" was an answer to requests about something else.
+
+Questions:
+
+- "Is Bluetooth on", "what theme is this", "how much battery do I have left" and "when does the screen lock" are answered from your desktop as it is now. The answer appears while you type, and nothing changes.
+- "How do I take a screenshot" and "what does super+k do" are answered with the key, read from your own keybindings. A plan for something that has a key names the key.
+
+Where to look:
+
+- When Makase cannot do something, or is not sure, it lists up to three places: a key, a menu, or a page of the Omarchy manual. Down and Enter open one. The search runs on your machine, over your menu, your keys and the headings and words of the 4.6.2 manual.
+
+What it does:
+
+- One request can hold up to eight changes, where it was three. "Gaps 12, border 3, rounding 8 and bar at the bottom" is one plan.
+- After a change you can go on from it: "a bit more", "no, left", "make it 12", "turn it off".
+- "Turn off the night light" turns it off. Omarchy's own command for it is a switch that goes the other way when it is off already. The same goes for do not disturb, the screensaver, suspend, the bar, the gaps and the square window. If it is that way already, Makase says so and does nothing.
+- After it changes a setting Makase reads it back, and tells you when something else in your config overrides it.
+- The empty box shows three examples.
+- Typing brings the model back when the box has been open for a while. It took an Enter before.
+- When you type faster than the model answers, only the newest version of the text is worked out.
+
+How well it does this was measured on 150 requests taken from Omarchy's public discussions and issues. They were set aside before the work on this version began, and I did not look at them until the plans were final. Another AI model judged the plans, without knowing which version made them or whether it had warned. Most of these requests are for things Makase cannot do. 0.4.4 showed a wrong plan and no sign of doubt for 103 of the 150. 0.5.0 did so for 12. Only 5 of the 150 got the right plan from 0.4.4 and 4 from 0.5.0, so this says little about the requests Makase is made for. On the 752 written ones, about 1 in 100 right plans now gets a warning it does not need. The list of places to look is the weak part: of the 40 it showed, 16 had a row that helped. One thing changed after this test. A question or a refusal that is a guess says so now, and no plan came out differently.
+
+It ran on Omarchy 4.6.2 in a virtual machine, installed from the official image and updated from 0.4.4 with `omarchy plugin update`. The box was opened with its key and typed into. That is the first time anything typed into a 0.4 or 0.5 box reached a real desktop. The virtual machine has no Bluetooth, no battery, no microphone and no screen to dim.
+
+The model is still the one from 0.4.0, so an update from 0.4 downloads nothing.
+
 ## 0.4.4
 
 Makase no longer does the opposite of what you asked, or something you never asked for.

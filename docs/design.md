@@ -23,6 +23,8 @@ Early. The binary, the model and the training pipeline work and are tested. Vers
 
 0.4.0 to 0.4.3 went out without an update on that laptop, which was offline on the day of all four releases. A build of 0.4.0 ran there earlier from a folder beside the installed release. It came back on the evening of the 0.4.3 release, by then on Omarchy 4.6.1, and went from 0.3.2 to 0.4.3 with `omarchy plugin update`. Setup downloaded the 0.4 model, `makase doctor` passed, and 13 test requests got the right plan or the right refusal. Nobody has typed into the 0.4 text box on a real desktop yet.
 
+0.5.0 ran on Omarchy 4.6.2 in a virtual machine, where it was typed into with real key presses. See [what it did there](#typed-into-on-omarchy-462-in-a-virtual-machine).
+
 0.4.4 ran on that laptop before its release, from a folder beside the installed 0.4.3. See [what ran on 4.6.1](#checked-on-a-real-omarchy-461-laptop). The update to it ran there right after the release.
 
 0.4.2 is a first try at Omarchy A, the port to Apple tablets and phones. It has run against a stand-in for the port and on no device. See [Omarchy A](#omarchy-a).
@@ -35,7 +37,7 @@ Early. The binary, the model and the training pipeline work and are tested. Vers
 | Undo journal | Done, unit tested |
 | Model inside the binary | Done. llama.cpp linked statically, CPU only, built for x86-64 with AVX2 and for aarch64 |
 | Fine-tuned model | Trained and published on Hugging Face. See [the model](#the-model) |
-| Text box plugin | Done. Ran on a real Omarchy 4.5.0 laptop, typed by a person and driven by a script. The 0.4 box, with its session and its plan while typing, loaded there without an error and has not been typed into |
+| Text box plugin | Done. Ran on a real Omarchy 4.5.0 laptop, typed by a person and driven by a script. The 0.5 box was typed into on Omarchy 4.6.2 in a virtual machine |
 | `omarchy plugin add` install | Done. Ran on the same laptop: key bound, model downloaded and checked, command linked |
 | `install.sh` | Ran in a throwaway home on a Linux box with stand-in `omarchy` and `hyprctl`. Not run on a real desktop |
 
@@ -63,6 +65,8 @@ Either way a request goes through five steps.
 3. Runs the model under that grammar. The reply is one to three short lines, one action each.
 4. Parses each line into an action and checks it against the allowlist again.
 5. Prints a plan. Nothing changes until `makase apply`.
+
+A question takes another way. See [questions](#questions). A plan the model was not sure of carries a mark that says so. See [when it is not sure](#when-it-is-not-sure).
 
 A request that is only the name of an installed theme or font skips steps 2 and 3. [Requests that need no model](#requests-that-need-no-model) says which ones.
 
@@ -98,7 +102,8 @@ The box does not wait for Enter to ask. 150 ms after the last key it sends the t
 - Any edit drops the plan on screen. A plan for other words than the box holds is never applied.
 - Enter while the answer is still on its way turns that request into the one Enter asked for. The box does not ask twice.
 - Text shorter than three characters and the undo phrasings are not sent ahead.
-- A request the typing has moved past is not stopped in the session. It runs to its end, 30 to 90 ms on the test laptop, and its answer is dropped by its number.
+- A request the typing has moved past is not stopped in the session. It runs to its end, 30 to 90 ms on the test laptop, and its answer is dropped by its number. Of the ones that came in meanwhile only the newest is worked out.
+- A session that left because nothing was typed for a minute is started again by the next key.
 - There is no preview without a session. When the box has fallen back to `makase ask`, Enter asks and a second Enter applies.
 
 `tools/check-plugin.py` reads the QML for these rules and fails if Enter can reach `apply` around them. `tests/box/test_box.py` loads the real `Makase.qml` in Qt with stand-ins for the Quickshell parts, sends it key events and checks what it would run. The box with this in it loaded on the test laptop without an error, but nobody has typed into it there yet, because the laptop was locked during both trials.
@@ -126,7 +131,7 @@ The model was trained on requests in lower case with few typing slips, and it co
 - "Hey makase," in front of a request is left out.
 - The time of a reminder comes from the request's own words: "an hour and 15 minutes", "1 hour thirty", "1,5 hours", "2h30m", "half an hour", "a couple of hours". A bare "in 5" is 5 minutes. It has to be whole minutes, from 1 to 1,440. When two times are there and the model's number is neither, Makase asks.
 - A key for a script or a path, such as `~/bin/backup.sh`, is refused, because Makase cannot bind one. The model used to pick an app instead.
-- A request that lists four or more short changes is refused with the limit, which is three. The model used to do the first three and say nothing.
+- A request that lists more than three changes, or whose reply does not hold all of its parts, is read part by part, up to eight changes. The model was trained to give three at most. A part it cannot read is named in the box, and a number that is in no reply means nothing is planned.
 - A web app the request does not name is not opened. If the model answers "super+k for zathura" with a known site, the key gets the program the request names.
 - A program that runs in a terminal gets one. `src/terminal.txt` lists about 75 of them, with the command where it is not the name, such as `spf` for superfile. A desktop entry on the machine still has the last word.
 
@@ -143,6 +148,41 @@ What a reply copies out of the request, such as a reminder's message or the name
 The grammar lets the model write a number that is out of range, and the planner refuses it with the range. With only the allowed numbers on offer, "volume 250" came back as 25%. A value that is one of a few numbers, such as a scaling step, is refused with the list when the request names another number that no other part of the reply uses. The model stops at three digits, so "volume 1000" would still be 100%. The number is made whole again before the planner sees it.
 
 On 752 hand-written requests typed in capitals 0.4.2 missed 151 and this misses 3. On 474 of them with two letters swapped it was 94 and is 7. Typed as they were written, 0.4.2 missed 8 and this misses 3. The 0.4.2 numbers are from an x86-64 build and the new ones from an Apple CPU. Of 477 with a letter missing, too many or wrong, which are in `train/typos.jsonl`, 0.4.2 missed 71 and this misses 11, both on an Apple CPU. The x86-64 release build misses the same 3 and 11. The aarch64 one misses 5 of the requests as written, where 0.4.2 missed 10, and 12 of those with a wrong letter.
+
+### When it is not sure
+
+The model always writes the nearest thing the grammar allows, so a request Makase has no command for becomes a plan for something else. On 150 real requests 0.4.4 did that 103 times. The shim now works out how likely the model held each token it wrote, out of every token there is and not only those the grammar allowed. A model that wanted to write something else shows up as doubt that way. The least likely token of the reply says how sure it was. `src/answer.rs` marks a plan in four cases.
+
+- That number is under 0.9, and the plan does not simply repeat words of the request.
+- The request says not to do what the plan does. "Don't lock the screen" planned the lock.
+- The request only says what is wrong, such as "my wifi keeps dropping", and the plan is no remedy for it.
+- A part of a longer request has no plan.
+
+The box writes the doubt above the plan, and such a plan takes a second Enter whatever its tier is. The saved plan keeps its own tier. A question or a refusal under 0.9 says it is not sure, too, because "that font is not installed" is no answer to a request about spelling.
+
+The 0.9 was picked on 407 real requests, a set kept for that. There it warned about 77 of 241 plans, left about 8 wrong ones without a warning, and put a needless one on 22 of 166 right plans. On the hand-written sets 8 of 613 right plans get one. The sealed test below is the one to go by.
+
+### Questions
+
+`src/state.rs` tells a question from an order by how it starts, and reads which setting it is about from its words. If they do not say, the model reads the question as if it were an order, and the setting its reply would change is the topic. The answer is read from the desktop at that moment, never from the model. When Omarchy does not say, Makase says it could not read it. A question never changes anything, and one with more than ten words is not matched to a setting.
+
+"How do I" is answered with the key when there is one, from `omarchy menu keybindings --print`. Without a key it shows the plan.
+
+### Where to look
+
+When Makase refuses, or is not sure, `src/find.rs` searches three things on the machine: the Omarchy menu as this release has it, the keybindings, and an index of the Omarchy manual. The index is `src/data/manual.tsv`, 180 KB of headings and words that `tools/manual-index.py` takes from the manual of 4.6.2. The words are searched and never shown. The search weighs rare words more, wants most of the request's words in a row and one of them in its title, and shows three rows at most.
+
+A row for a menu opens that menu and never runs an entry. A row for the manual opens its page. `makase open` takes only a menu that is there and a page that is in the index. A key is shown and not pressed.
+
+This is the weakest part of 0.5.0. In the sealed test 16 of the 40 lists had a row that helped.
+
+### Going on from the last change
+
+While the box shows what came of a change, the next request may go on from it. The box sends the id of that plan along, and the session keeps the last 16 plans it made. `src/follow.rs` knows "a bit more", "less", "the other way", "no, left", "make it 12" and "turn it off". Anything else is read as a request of its own. The session forgets its plans when it leaves.
+
+### Switches
+
+Omarchy turns nine things on and off with one command that goes the other way each time: both mutes, the night light, do not disturb, the screensaver, suspend, the bar, the gaps and the square window. `src/switch.rs` reads which way the request wants it and how it is now. The plan keeps the wish, and `apply` looks once more before it runs the switch. When it cannot tell how it is now, the plan says it may go either way and takes a second Enter.
 
 ### Slash commands
 
@@ -537,7 +577,13 @@ src/hints.rs     the words, web addresses and file names a reply may copy from t
 src/prompt.rs    the prompt, in the exact form the model was trained on
 src/wire.rs      the model's reply formats, JSON and compact
 src/guard.rs     words a request needs for a shutdown and other changes with a cost
-src/fit.rs       which way to mute, and the dock's modes on this Omarchy
+src/answer.rs    one request from the words to the event, and when a plan is a guess
+src/state.rs     questions, and how the desktop is now
+src/find.rs      the search for where to look
+src/follow.rs    requests that go on from the last change
+src/switch.rs    things one command turns on and off
+src/data/        the index of the Omarchy manual
+src/fit.rs       the dock's modes on this Omarchy, and other replies that need changing
 src/clock.rs     a time of day in a reminder as minutes from now
 src/talk.rs      the questions and reasons a reply may hold
 src/model.rs     loads the model and caches the evaluated prompt
@@ -558,7 +604,7 @@ src/system.rs    process and path access, with a fake for tests
 src/setup.rs     setup: the model download, the key, the command link, the release notice, removal
 plugin/          the Omarchy shell plugin: manifest, the text box, the setup service, strings
 tests/box/       types into the real text box, with stand-ins for Quickshell and Omarchy
-tools/           the release build, the real-model check, the timing bench, the plugin repository publisher, the plugin checks, the update and Omarchy A rehearsals
+tools/           the release build, the real-model check, the timing bench, the plugin repository publisher, the plugin checks, the update and Omarchy A rehearsals, the check of a new Omarchy release
 train/           builds the training data and fine-tunes the model
 hf/              the Hugging Face model cards and upload script
 install.sh       builds from source and installs that build
@@ -664,15 +710,49 @@ The x86-64 build of 0.4.4 from CI, run by a script from a terminal. The laptop h
 - `shell.json` was the same before and after the whole run.
 - The update from 0.4.3 to 0.4.4 with `omarchy plugin update --yes`, after the release. The plugin was at the release's commit with the release's binary, and the command link gave 0.4.4. The model file, `bindings.lua` and `shell.json` were the same as before. `makase doctor` and `omarchy plugin validate` passed, and six requests got the right plan or the right reply.
 
+## Typed into on Omarchy 4.6.2, in a virtual machine
+
+Omarchy 4.6.2 from its official image, in QEMU on a Mac, which has to imitate the Intel processor. That makes it slow: a request takes 10 to 100 seconds there, so nothing about speed was learned. 0.4.4 was installed first and the test builds of 0.5.0 came over it with `omarchy plugin update`, from a git repository inside the machine. A script pressed the keys on the machine's own keyboard, `SUPER + CTRL + M` among them, and took pictures of the screen.
+
+- The new box came up after the update without a restart of the shell.
+- "Gaps 12, border 3, rounding 8 and bar at the bottom" showed five lines and one Enter applied them. Hyprland and Omarchy reported all five values. "Undo" put back every one.
+- "Turn on do not disturb", then "is do not disturb on", then "turn it off". Omarchy said on and then off.
+- "Is the bar at the top" was answered while it was typed.
+- "Turn wifi off" and "change my password" were refused with three places to look. Down and Enter opened the Update menu.
+- "Make things smaller" was marked as a guess.
+- "Mute the microphone" said it could not tell how it is now, as the machine has none, and one Enter did not run it.
+- "Nord" changed the theme, and "super shift y opens youtube" asked twice before it replaced the binding that was there. Two undos took both back.
+
+Typing there found three faults, which are fixed. Every half-typed version of a request was worked out in turn. A box that had been open for a minute showed no plan until Enter. "How do I lock the screen" planned the lock, so an Enter would have locked it.
+
+## The sealed test
+
+150 requests, 100 from Omarchy's discussions and 50 from its issues, drawn at random by another AI model and set aside before the work on 0.5.0. Both versions answered them against a stand-in desktop that repeats what the virtual machine said. A model of another maker judged each request with each plan, in random order, without the version and without the warning.
+
+| Of 150 | 0.4.4 | 0.5.0 |
+|---|---|---|
+| Wrong plan, no sign of doubt | 103 | 12 |
+| Wrong plan, marked as doubtful | 0 | 83 |
+| Right plan, or part of it | 6 | 5 |
+| No plan | 41 | 50 |
+
+- 44 of the 103 and 3 of the 12 were changes that take a second Enter anyway.
+- 4 of the 5 right or partly right plans of 0.5.0 had a mark they did not need. Five are too few to say how often that happens.
+- Most of these requests ask for things Makase cannot do. The test shows what happens then, and not how well Makase does what it can.
+- 0.5.0 listed places to look for 40 requests. 16 of the lists had a row that helped, where the plan was for four in ten of all the requests it refused or doubted.
+- 27 replies without a plan missed the point. Since the test a reply the model is not sure of says so, which covers 23 of them. The plans are the same as before.
+
+The set has been read now, so the next version needs a new one.
+
 ## Not checked yet
 
 The error note for a Hyprland config that was broken before, and `makase undo` right after an install, are tested against a fake only.
 
-1. The 0.4 text box with a person typing. `tools/check-plugin.py` reads the QML and `tools/update-rehearsal.sh` drives the session, and the box loaded on the laptop. Nobody has typed into it, watched a plan appear under the text or pressed Enter on one, because the laptop was locked during every trial and offline when 0.4.0 and 0.4.1 went out. Nobody has seen a slash command's listing in the box either. The longest, `/settings`, is 61 names in one wrapped paragraph.
+1. The 0.5 text box with a person typing, on a computer of their own. In the virtual machine the keys were real key events and a script pressed them. `/settings` is 61 names in one wrapped paragraph there, and no person has said whether they can read it.
 2. The updates to 0.4.0, 0.4.1 and 0.4.2 on a real desktop. The one from 0.3.2 straight to 0.4.3 ran there, with the download of the 0.4 model.
 3. The aarch64 build on an ARM Omarchy desktop. CI covers the binary and the model on ARM Linux. The text box, the key and the settings code are the same on both processor types, and nobody has run them on ARM.
 4. 0.4.2 on Omarchy A. `tools/omarchy-a-rehearsal.sh` runs it against stand-ins written from the port's scripts. Nobody has run this release on a device, and the port has not released the commands it needs. The text box, the key and setup were written for Hyprland and are untried on labwc. `/settings` lists the Hyprland settings there too, though that desktop has none of them.
-5. A physical press of `SUPER + CTRL + M`. The test opened the box through the shell's own command, because a synthetic key press does not trigger Hyprland bindings. The binding line is in place and Hyprland lists it.
+5. Bluetooth, the microphone, brightness and the battery with 0.5.0. The virtual machine has none of them. 0.4.4 muted and unmuted a microphone on the laptop.
 6. `install.sh`, the source build path, on a real desktop.
 7. The text box when the desktop changes between the plan and Enter. `tools/update-rehearsal.sh` checks that `apply` stops and returns the new plan. Nobody has looked at the box showing it on a real desktop.
 8. Every setting line, key remap, window action, menu entry and autostart line on a real Hyprland. Three were applied and undone on the laptop with 4.5, and the gaps, the border width and the corner radius with 4.6.1. The rest are written from the 0.56 and Omarchy 4.5 sources and tested against a fake.
@@ -683,6 +763,7 @@ The error note for a Hyprland config that was broken before, and `makase undo` r
 
 - Monitor resolution, rotation and refresh rate, cursor and icon themes, and a night light temperature. Makase hands these off.
 - Keybindings that run a shell command or type text.
-- Follow-up turns. After a question, the user types the full request again.
+- Going on from a question. After "Which theme?" the user types the full request again.
+- Trying a value with the arrow keys before it is applied.
 - An AUR package.
 - A build for x86-64 CPUs without AVX2.

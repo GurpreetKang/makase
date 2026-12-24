@@ -23,6 +23,8 @@ root = Path(__file__).resolve().parent.parent
 
 # The most requests a build may get wrong in each group. The x86-64 build of
 # 0.3.1 got 13, 0 and 0 wrong.
+# Four of the requests, two of them with a typing slip, ask for four changes and
+# still expect the refusal of 0.4. Since 0.5.0 they get a plan and count as wrong.
 LIMITS = {
     "hand-written": (["testset.jsonl", "testset2.jsonl", "testset3.jsonl", "testset4.jsonl", "testset5.jsonl"], 15),
     "app names": (["names-a.jsonl", "names-b.jsonl", "names-c.jsonl", "names-d.jsonl"], 2),
