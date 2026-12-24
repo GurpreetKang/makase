@@ -14,7 +14,7 @@ use crate::bind::{self, settle_terminal, settle_webapp};
 use crate::grammar::Lists;
 use crate::guard;
 use crate::hints::{capital, close_edge, open_edge, site, Hints};
-use crate::plan::{changes, is_half};
+use crate::plan::{changes, is_half, MOST};
 use crate::policy::{self, Arg};
 use crate::settings::{self, Kind};
 use crate::wire::is_talk;
@@ -29,7 +29,7 @@ const WHEN: &str = "In how many minutes?";
 /// Two of `talk::REASONS`.
 const NO_BIND: &str = "Makase cannot bind that.";
 const TOO_MANY: &str = "Makase makes up to three changes at a time.";
-const ONE_BY_ONE: &str = "Makase could not read all of that at once. Ask for one or two of those first.";
+pub const ONE_BY_ONE: &str = "Makase could not read all of that at once. Ask for one or two of those first.";
 
 /// One request, as it was typed and as the model gets to read it. Both have
 /// the same number of words.
@@ -89,31 +89,158 @@ impl Request {
     /// "gaps 12, border 3 and rounding 8" the border was dropped without a
     /// word, and with "border 3, rounding 8 and gaps 12" the outer gap was.
     pub fn left_out(&self, actions: &[Action]) -> Option<Vec<String>> {
-        let spans = spans(&self.text);
-        if actions.len() != 3 || !actions.iter().any(is_half) || spans.len() != 3 {
+        if actions.len() != 3 || !actions.iter().any(is_half) {
             return None;
+        }
+        Some(self.clauses()).filter(|parts| parts.len() == 3)
+    }
+
+    /// The things a request lists, each as a request of its own. Empty when
+    /// it asks for one thing.
+    pub fn clauses(&self) -> Vec<String> {
+        let spans = spans(&self.text);
+        // "Swap ctrl and alt" names two keys and one change.
+        let swaps = self.text.split(' ').any(|word| ["swap", "trade", "exchange", "swapped"].contains(&word));
+        if swaps && spans.len() == 2 {
+            return Vec::new();
+        }
+        let words: Vec<&str> = self.text.split(' ').collect();
+        let digit = |text: &str| text.contains(|c: char| c.is_ascii_digit());
+        // "Gaps 6 rounding 6 border 2" has nothing between its parts.
+        const NAMES: &[&str] = &[
+            "gaps",
+            "border",
+            "borders",
+            "rounding",
+            "radius",
+            "volume",
+            "brightness",
+            "inner",
+            "outer",
+            "opacity",
+            "bar",
+            "dock",
+        ];
+        let mut pieces = Vec::new();
+        for (start, end) in spans {
+            let mut from = start;
+            for at in start + 1..end.saturating_sub(1) {
+                if digit(words[at]) && NAMES.contains(&words[at + 1]) && words[from..at].iter().any(|word| NAMES.contains(word)) {
+                    pieces.push((from, at + 1));
+                    from = at + 1;
+                }
+            }
+            pieces.push((from, end));
+        }
+        if pieces.len() < 2 {
+            return Vec::new();
         }
         let said = |(start, end): (usize, usize)| {
             let words = &self.typed[start..end];
             close_edge(&words.join(" ")).to_string()
         };
-        let mut parts: Vec<String> = spans.into_iter().map(said).collect();
+        let mut parts: Vec<String> = pieces.into_iter().map(said).collect();
         // "inner and outer gaps 12" is one thing in two pieces.
         const GAP: &[&str] = &["inner", "outer", "gap", "both", "inside", "outside", "between", "edge"];
-        if parts.iter().filter(|part| GAP.iter().any(|word| part.to_lowercase().contains(word))).count() > 1 {
-            return None;
+        let gaps: Vec<&String> = parts.iter().filter(|part| GAP.iter().any(|word| part.to_lowercase().contains(word))).collect();
+        if gaps.len() > 1 && !gaps.iter().all(|part| digit(part)) {
+            return Vec::new();
         }
         // "gaps, border and rounding to 8" gives the value once, at the end.
-        let digit = |text: &str| text.contains(|c: char| c.is_ascii_digit());
-        let value = parts[2].rsplit_once(" to ").map(|(_, value)| value.to_string()).filter(|value| digit(value));
-        if let Some(value) = value {
-            for part in &mut parts[..2] {
-                if !digit(part) && !part.contains(" to ") {
-                    *part = format!("{part} {value}");
-                }
+        let (last, others) = parts.split_last_mut().expect("there are two at least");
+        let value = last.rsplit_once(" to ").map(|(_, value)| value.to_string()).filter(|value| digit(value));
+        if let Some(value) = value.filter(|_| others.iter().all(|part| !digit(part) && !part.contains(" to "))) {
+            for part in others {
+                *part = format!("{part} {value}");
             }
         }
-        Some(parts)
+        // "Turn off blur, shadows and animations" says what to do once, at
+        // the start.
+        if let Some(verb) = self.shared_verb(&parts) {
+            for part in &mut parts[1..] {
+                *part = format!("{verb} {part}");
+            }
+        }
+        parts
+    }
+
+    /// The verb of the first part, when the others are names and no more.
+    fn shared_verb(&self, parts: &[String]) -> Option<String> {
+        const VERBS: &[&str] = &[
+            "turn off",
+            "turn on",
+            "switch off",
+            "switch on",
+            "disable",
+            "enable",
+            "hide",
+            "show",
+            "no",
+            "mute",
+            "unmute",
+        ];
+        let first = parts.first()?.to_lowercase();
+        let verb = VERBS.iter().find(|verb| first.strip_prefix(**verb).is_some_and(|rest| rest.starts_with(' ')))?;
+        const NAMES: &[&str] = &[
+            "blur",
+            "shadow",
+            "shadows",
+            "transparency",
+            "animations",
+            "gaps",
+            "borders",
+            "border",
+            "dimming",
+            "bluetooth",
+            "touchpad",
+            "touchscreen",
+            "bar",
+            "dock",
+            "screensaver",
+            "notifications",
+            "sound",
+            "mic",
+            "microphone",
+            "speakers",
+            "rounding",
+            "seconds",
+            "tearing",
+            "vrr",
+            "nightlight",
+        ];
+        const SMALL: &[&str] = &["the", "my", "window", "windows", "all", "night", "light", "top", "do", "not", "disturb"];
+        let bare = |part: &String| {
+            let part = part.to_lowercase();
+            let words: Vec<&str> = part.split(' ').collect();
+            words.iter().all(|word| NAMES.contains(word) || SMALL.contains(word)) && words.iter().any(|word| NAMES.contains(word) || *word == "light" || *word == "disturb")
+        };
+        parts[1..].iter().all(bare).then(|| verb.to_string())
+    }
+
+    /// True when the first part has the verb for all of them. The model tends
+    /// to read it for the first one only.
+    pub fn shares_a_verb(&self) -> bool {
+        let parts: Vec<String> = parts(&self.text);
+        parts.len() > 1 && self.shared_verb(&parts).is_some_and(|verb| verb != "mute" && verb != "unmute")
+    }
+
+    /// A number of the request that is in none of the actions, as when "inner
+    /// gaps 4 outer gaps 12" came out as one gap.
+    pub fn lost_a_number(&self, actions: &[Action]) -> bool {
+        // Keys, texts and times have numbers of their own, and are read
+        // elsewhere.
+        let plain = |action: &Action| match action {
+            Action::Cmd { .. } => !is_reminder(action),
+            Action::Set { key, to } => !to.ends_with(['s', 'm', 'h']) && !key.starts_with("clock."),
+            _ => false,
+        };
+        if !actions.iter().all(plain) {
+            return false;
+        }
+        let there: Vec<f64> = actions.iter().flat_map(numbers_of).collect();
+        let bare = |word: &str| -> Option<f64> { close_edge(word).trim_end_matches("px").trim_end_matches('%').parse().ok() };
+        let said: Vec<f64> = self.text.split(' ').filter_map(bare).collect();
+        said.len() > 1 && said.iter().any(|n| !there.iter().any(|m| (m - n).abs() < 0.001 || (m * 100.0 - n).abs() < 0.1))
     }
 
     /// One reply out of the replies to the parts of `left_out`. `None` for a
@@ -130,14 +257,14 @@ impl Request {
                     }
                 }
                 None => {
-                    return vec![Action::Handoff {
-                        reason: format!("Makase did not understand \"{part}\", so nothing was planned."),
-                    }]
+                    return vec![not_understood(&part)];
                 }
             }
         }
-        if changes(&all) > 3 {
-            return vec![Action::Handoff { reason: TOO_MANY.into() }];
+        if changes(&all) > MOST {
+            return vec![Action::Handoff {
+                reason: format!("Makase makes up to {MOST} changes at a time."),
+            }];
         }
         // A part can read as something else on its own.
         if !whole.iter().all(|action| all.contains(action)) {
@@ -353,6 +480,23 @@ impl Request {
 }
 
 /// `~/bin/backup`, `./start.sh`, `/opt/tools/run`.
+/// What the model says when it has no idea.
+pub const WHAT: &str = "What would you like to change?";
+
+pub fn is_reminder(action: &Action) -> bool {
+    matches!(action, Action::Cmd { argv } if argv.first().is_some_and(|word| word == "reminder"))
+}
+
+pub fn is_too_many(actions: &[Action]) -> bool {
+    matches!(actions, [Action::Handoff { reason }] if reason == TOO_MANY)
+}
+
+pub fn not_understood(part: &str) -> Action {
+    Action::Handoff {
+        reason: format!("Makase did not understand \"{part}\", so nothing was planned."),
+    }
+}
+
 fn is_path(word: &str) -> bool {
     let bare = close_edge(open_edge(word));
     let rest = ["~/", "./", "/"].iter().find_map(|start| bare.strip_prefix(start));
@@ -1492,7 +1636,9 @@ mod tests {
         assert!(said(request.together(whole.clone(), some)).contains("\"border 3\""));
         // More came out than went in.
         let more = [gaps("12"), vec![border.clone(), set("animations.enabled", "off")], vec![rounding.clone()]];
-        assert_eq!(said(request.together(whole.clone(), answered(&more))), TOO_MANY);
+        assert_eq!(request.together(whole.clone(), answered(&more)), more.concat());
+        let many = [gaps("12"), (0..MOST).map(|n| set("audio.volume", &format!("{n}%"))).collect(), vec![rounding.clone()]];
+        assert!(said(request.together(whole.clone(), answered(&many))).contains("up to 8"));
 
         let parts = read("gaps, border and rounding to 8").left_out(&with("8", rounding.clone())).unwrap();
         assert_eq!(parts, ["gaps 8", "border 8", "rounding to 8"]);
@@ -1511,6 +1657,35 @@ mod tests {
         assert!(read("volume 40, border 3 and rounding 8")
             .left_out(&[set("audio.volume", "40%"), border, rounding])
             .is_none());
+    }
+
+    #[test]
+    fn a_list_comes_apart_into_requests_of_their_own() {
+        for (typed, parts) in [
+            ("gaps 6 rounding 6 border 2", &["gaps 6", "rounding 6", "border 2"][..]),
+            (
+                "inner gaps 4 outer gaps 12 and dim inactive windows",
+                &["inner gaps 4", "outer gaps 12", "dim inactive windows"],
+            ),
+            ("turn off blur, shadows and animations", &["turn off blur", "turn off shadows", "turn off animations"]),
+            ("turn off the bar and lock the screen", &["turn off the bar", "lock the screen"]),
+            ("no gaps and no border", &["no gaps", "no border"]),
+            ("inner and outer gaps 12", &[]),
+            ("swap ctrl and alt", &[]),
+            ("bar at the bottom", &[]),
+            ("set the volume to 40", &[]),
+        ] {
+            assert_eq!(read(typed).clauses(), parts, "{typed}");
+        }
+    }
+
+    #[test]
+    fn a_number_nobody_used_is_noticed() {
+        let set = |key: &str, to: &str| Action::Set { key: key.into(), to: to.into() };
+        assert!(read("inner gaps 4 outer gaps 12").lost_a_number(&[set("general.gaps_in", "4")]));
+        assert!(!read("inner gaps 4 outer gaps 12").lost_a_number(&[set("general.gaps_in", "4"), set("general.gaps_out", "12")]));
+        assert!(!read("opacity 80 and volume 40").lost_a_number(&[set("decoration.active_opacity", "0.8"), set("audio.volume", "40%")]));
+        assert!(!read("super+1 opens firefox").lost_a_number(&[Action::Unbind { keys: "SUPER + 1".into() }]));
     }
 
     #[test]

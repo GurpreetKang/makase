@@ -781,6 +781,50 @@ fn hypr_text(sys: &dyn System, option: &str) -> Option<String> {
     }
 }
 
+/// How a setting is now, in the words a plan would use. `None` when it cannot
+/// be read, or has a value Makase has no word for.
+pub fn now(setting: &Setting, sys: &dyn System, paths: &Paths) -> Option<String> {
+    match (&setting.store, &setting.kind) {
+        (Store::Hypr { option, .. }, Kind::Bool) => hypr_number(sys, option).map(|on| if on == 0.0 { "off" } else { "on" }.into()),
+        (Store::Hypr { option, .. }, Kind::Int { .. } | Kind::Float { .. }) => hypr_number(sys, option).map(number),
+        (Store::Hypr { option, .. }, Kind::Choice(choices)) => {
+            let stored = match hypr_value(sys, option)? {
+                serde_json::Value::String(text) => lua_string(&text),
+                serde_json::Value::Bool(on) => u8::from(on).to_string(),
+                other => number(other.as_f64()?),
+            };
+            choices.iter().find(|(_, value)| *value == stored).map(|(word, _)| word.replace('_', " "))
+        }
+        (Store::Hypr { option, .. }, Kind::Color) => {
+            // `ffcba6f7 0deg`, with how solid it is in front.
+            let text = hypr_text(sys, option)?;
+            let hex = text.split(|c: char| !c.is_ascii_hexdigit()).find(|part| part.len() == 8)?;
+            Some(format!("#{}", &hex[2..]))
+        }
+        (Store::Xkb, Kind::Choice(choices)) => {
+            let tokens = options_now(sys, &file(paths, File::Input)).ok()?;
+            let held = choices.iter().find(|(_, token)| !token.is_empty() && tokens.iter().any(|t| t == token));
+            held.or_else(|| choices.iter().find(|(_, token)| token.is_empty())).map(|(word, _)| word.replace('_', " "))
+        }
+        (Store::Layout, _) => {
+            let layouts = hypr_text(sys, "input:kb_layout").filter(|text| !text.is_empty())?;
+            let variants = hypr_text(sys, "input:kb_variant").unwrap_or_default();
+            let mut variants = variants.split(',').map(str::trim);
+            let named = layouts.split(',').map(|layout| match variants.next().filter(|variant| !variant.is_empty()) {
+                Some(variant) => format!("{} ({variant})", layout.trim()),
+                None => layout.trim().to_string(),
+            });
+            Some(named.collect::<Vec<_>>().join(", "))
+        }
+        (Store::Volume, _) => {
+            let out = sys.run("wpctl", &words(&["get-volume", "@DEFAULT_AUDIO_SINK@"])).ok().filter(|out| out.ok)?;
+            let level: f64 = out.stdout.strip_prefix("Volume:")?.split_whitespace().next()?.parse().ok()?;
+            Some(format!("{}%", (level * 100.0).round()))
+        }
+        _ => None,
+    }
+}
+
 fn file(paths: &Paths, file: File) -> PathBuf {
     paths.hypr_dir.join(match file {
         File::Input => "input.lua",

@@ -1,0 +1,1187 @@
+//! Questions about the desktop, and true answers to them.
+//!
+//! "Is the night light on" used to plan turning it on. A question is told
+//! from its words before any plan is made, and is answered with what the
+//! desktop says when it is asked. Nothing here changes anything, and what
+//! cannot be read is said to be unread.
+//!
+//! An answer names what it is about, "The night light is off", so a question
+//! that was taken for another one shows.
+
+use crate::action::Action;
+use crate::bind;
+use crate::find::{key_lines, split, stem, told};
+use crate::grammar::Lists;
+use crate::settings;
+use crate::switch::Switch;
+use crate::system::{words, Paths, System};
+
+/// What the words of a request make of it.
+#[derive(Debug, PartialEq)]
+pub enum Asked {
+    /// A change to make, as far as the words say.
+    Change,
+    /// How something is.
+    State,
+    /// How to do something, and what.
+    HowTo(String),
+    /// Which keys do something, and what.
+    KeysFor(String),
+    /// What a key does.
+    Key(String),
+    /// What a thing is, or what Makase can do.
+    What,
+    Makase,
+}
+
+/// The request in small letters, one space between words, and no more of
+/// "what's" than "what is".
+fn plain(text: &str) -> String {
+    let text = text.to_lowercase().replace('\u{2019}', "'");
+    let mut out: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        let bare = word.trim_matches(|c: char| ",.!?;:\"".contains(c));
+        for (short, long) in [
+            ("what's", "what is"),
+            ("whats", "what is"),
+            ("which's", "which is"),
+            ("where's", "where is"),
+            ("wheres", "where is"),
+            ("how's", "how is"),
+            ("when's", "when is"),
+            ("who's", "who is"),
+            ("why's", "why is"),
+            ("hows", "how is"),
+        ] {
+            if bare == short {
+                out.extend(long.split(' ').map(String::from));
+            }
+        }
+        if !["what's", "whats", "which's", "where's", "wheres", "how's", "when's", "who's", "why's", "hows", ""].contains(&bare) {
+            out.push(bare.to_string());
+        }
+    }
+    while out.len() > 1 && ["hey", "hi", "hello", "ok", "okay", "so", "um", "uh", "and", "please", "makase", "omarchy", "wait"].contains(&out[0].as_str()) {
+        out.remove(0);
+    }
+    out.join(" ")
+}
+
+fn after<'a>(text: &'a str, starts: &[&str]) -> Option<&'a str> {
+    starts
+        .iter()
+        .find_map(|start| text.strip_prefix(start).filter(|rest| rest.is_empty() || rest.starts_with(' ')).map(str::trim_start))
+}
+
+/// The chord a question names, such as `super+k` or `super shift y`.
+fn chord(text: &str) -> Option<String> {
+    let modifier = |word: &str| ["super", "win", "cmd", "meta", "ctrl", "control", "alt", "shift"].contains(&word);
+    let parts: Vec<&str> = text.split([' ', '+', '-']).filter(|part| !part.is_empty() && *part != "plus").collect();
+    let start = parts.iter().position(|part| modifier(part))?;
+    let mut keys: Vec<&str> = parts[start..].iter().copied().take_while(|part| modifier(part)).collect();
+    keys.push(parts.get(start + keys.len())?);
+    let named = keys.iter().map(|key| if ["win", "cmd", "meta"].contains(key) { "super" } else { key });
+    bind::normalize_keys(&named.collect::<Vec<_>>().join("+")).ok()
+}
+
+pub fn asked(typed: &str) -> Asked {
+    let text = plain(typed);
+    let text = text.as_str();
+    const KEYS: &str = "key keys shortcut shortcuts hotkey hotkeys keybinding keybindings keybind binding combo chord";
+    let is_key = |word: &str| KEYS.split(' ').any(|key| key == word);
+    if [
+        "what can you do",
+        "what can i do",
+        "what can i ask",
+        "what can i say",
+        "what can i type",
+        "what do you do",
+        "what can makase do",
+        "what are you",
+        "who are you",
+        "help",
+    ]
+    .iter()
+    .any(|start| after(text, &[start]).is_some_and(|rest| ["", "here", "for me", "with this", "with you"].contains(&rest)))
+    {
+        return Asked::Makase;
+    }
+    let how = [
+        "how do i",
+        "how do you",
+        "how can i",
+        "how could i",
+        "how would i",
+        "how should i",
+        "how to",
+        "how do we",
+        "how can you",
+        "can i",
+        "could i",
+        "is there a way to",
+        "is there any way to",
+        "is it possible to",
+        "any way to",
+        "what is the way to",
+        "what is the best way to",
+        "is there a setting to",
+        "where do i",
+        "where can i",
+    ];
+    if let Some(rest) = after(text, &how).filter(|rest| !rest.is_empty()) {
+        return Asked::HowTo(rest.to_string());
+    }
+    // Orders that are worded as questions.
+    if after(
+        text,
+        &[
+            "can you",
+            "could you",
+            "would you",
+            "will you",
+            "can we",
+            "can u",
+            "what about",
+            "how about",
+            "why don't you",
+            "why not",
+        ],
+    )
+    .is_some()
+    {
+        return Asked::Change;
+    }
+    let mut parts = text.split(' ');
+    let (first, second) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    let opens = match first {
+        "is" | "are" | "does" | "did" | "what" | "which" | "why" | "who" | "whose" | "was" | "were" | "has" | "isn't" | "aren't" | "should" => true,
+        "am" => second == "i",
+        "do" => ["i", "you", "my", "we"].contains(&second),
+        "have" => second == "i",
+        // "When I type, hide the pointer" is an order.
+        "when" => ["does", "do", "will", "is", "did", "was", "are"].contains(&second),
+        "where" => ["is", "are", "does", "do", "did", "will"].contains(&second),
+        "how" => true,
+        _ => false,
+    };
+    let asks = opens || typed.trim_end().ends_with('?');
+    // "Current font" and "tell me the theme" ask, too.
+    let told = after(
+        text,
+        &[
+            "show me the current",
+            "show the current",
+            "show my current",
+            "show current",
+            "what the current",
+            "tell me",
+            "current",
+            "my current",
+        ],
+    );
+    if told.is_some_and(|rest| topic(rest).is_some()) {
+        return Asked::State;
+    }
+    // "Nord?" and "bar at the bottom?" are orders said softly. "Bluetooth
+    // on?" has nothing in it to change to.
+    if !opens {
+        let bare = |word: &str| ["on", "off", "size", "muted", "enabled", "disabled", "hidden", "now", "the", "my", "current", "level"].contains(&word) || topic(word).is_some();
+        let known = asks && topic(text).is_some() && text.split(' ').all(bare);
+        return if known { Asked::State } else { Asked::Change };
+    }
+    let has_key = text.split(' ').any(is_key);
+    {
+        if let Some(chord) = chord(text) {
+            return Asked::Key(chord);
+        }
+        let which = matches!(first, "what" | "which" | "is" | "where" | "does" | "do");
+        if which && has_key {
+            // "Which key is the app launcher" and "is there a key for sound".
+            let skip = [
+                "what", "which", "is", "are", "the", "do", "does", "i", "there", "a", "an", "any", "have", "where", "to", "for", "my", "of", "will", "can", "press", "use",
+                "should",
+            ];
+            let rest: Vec<&str> = text.split(' ').skip_while(|word| skip.contains(word) || is_key(word)).collect();
+            // "What are my keys" and "which keyboard layout".
+            return Asked::KeysFor(rest.join(" "));
+        }
+        if let Some(rest) = after(text, &["what opens", "what launches", "what closes", "what starts"]).filter(|rest| !rest.is_empty()) {
+            return Asked::KeysFor(rest.to_string());
+        }
+        // What a thing is or does. It has no value to tell.
+        if first == "what" && (["a", "an"].contains(&text.split(' ').nth(2).unwrap_or("")) || text.ends_with(" do") || text.ends_with(" mean")) {
+            return Asked::What;
+        }
+    }
+    Asked::State
+}
+
+/// The keys for something, by what Omarchy says each key does.
+pub fn keys_for(what: &str, listing: &str) -> Option<String> {
+    // Words that go with any key, on either side.
+    const IDLE: &[&str] = &[
+        "open",
+        "launch",
+        "take",
+        "press",
+        "hit",
+        "do",
+        "another",
+        "different",
+        "other",
+        "opens",
+        "launches",
+        "takes",
+        "next",
+        "menu",
+        "app",
+        "current",
+        "active",
+        "universal",
+        "toggle",
+    ];
+    let what = match what.trim().trim_start_matches("the ").trim_start_matches("my ") {
+        "app launcher" | "launcher" | "application launcher" | "app menu" | "apps menu" => "apps",
+        "file explorer" | "files" | "file browser" => "file manager",
+        "wallpaper" | "change wallpaper" | "change the wallpaper" | "wallpaper switcher" => "background switcher",
+        "wifi" | "wi-fi" => "network",
+        other => other,
+    };
+    let idle = |word: &String| IDLE.iter().any(|idle| stem(idle) == *word);
+    let mut need = told(what);
+    if need.iter().any(|word| !idle(word)) {
+        need.retain(|word| !idle(word));
+    }
+    if need.is_empty() {
+        return None;
+    }
+    let said: Vec<String> = split(what).iter().map(|word| stem(word)).collect();
+    // The fewest words that were not asked for, then the most that were.
+    // Of ten workspaces, the first.
+    let mut best: Option<((usize, usize, bool), &str, Vec<&str>)> = None;
+    for (keys, does) in key_lines(listing) {
+        let has: Vec<String> = split(does).iter().map(|word| stem(word)).collect();
+        if !need.iter().all(|word| has.contains(word)) {
+            continue;
+        }
+        let number = |word: &String| word.chars().all(|c| c.is_ascii_digit());
+        let extra = told(does).iter().filter(|word| !need.contains(word) && !idle(word) && !number(word)).count();
+        let shared = has.iter().filter(|word| said.contains(word)).count();
+        let numbered = does.ends_with(|c: char| c.is_ascii_digit());
+        let rank = (extra, usize::MAX - shared, numbered && !does.ends_with(" 1"));
+        match &mut best {
+            Some((held, same, all)) if *held == rank && *same == does => all.push(keys),
+            Some((held, ..)) if *held <= rank => {}
+            _ => best = Some((rank, does, vec![keys])),
+        }
+    }
+    let ((extra, ..), does, mut keys) = best?;
+    if extra > 1 {
+        return None;
+    }
+    // A media key is only worth a word when there is no other.
+    if keys.iter().any(|key| !key.contains("XF86")) {
+        keys.retain(|key| !key.contains("XF86"));
+    }
+    keys.truncate(2);
+    let more = if does.ends_with(" 1") { ", and so on" } else { "" };
+    Some(format!("{does}: {}{more}", keys.join(" or ").replace(" / ", " or ")))
+}
+
+/// What one chord does now.
+pub fn key_does(keys: &str, listing: &str) -> String {
+    match bind::find_conflict(listing, keys) {
+        Some(does) => format!("{keys}: {does}."),
+        None => format!("{keys} does nothing yet."),
+    }
+}
+
+/// Omarchy's own key for what an action does, and what it calls it. Only
+/// where the key does the very same thing.
+pub fn shortcut(action: &Action, listing: &str) -> Option<(String, String)> {
+    const SAME: &[(&str, &str)] = &[
+        ("system lock", "Lock system"),
+        ("capture screenshot", "Screenshot"),
+        ("toggle bar", "Toggle top bar"),
+        ("hyprland window gaps toggle", "Toggle window gaps"),
+        ("hyprland window single square aspect toggle", "Toggle single-window square aspect"),
+        ("hyprland window close all", "Close all windows"),
+        ("hyprland workspace layout toggle", "Cycle workspace layout"),
+        ("hyprland monitor scaling up", "Monitor scaling up"),
+        ("hyprland monitor scaling down", "Monitor scaling down"),
+        ("hyprland monitor internal toggle", "Toggle laptop display"),
+        ("toggle notification silencing", "Toggle silencing notifications"),
+        ("reminder show", "Show reminders"),
+        ("reminder clear", "Clear reminders"),
+        ("menu summon root", "Omarchy menu"),
+        ("menu summon apps", "Apps"),
+        ("menu summon capture", "Capture menu"),
+        ("menu summon toggle", "Toggle menu"),
+        ("menu summon hardware", "Hardware menu"),
+        ("menu summon system", "System menu"),
+        ("menu summon background", "Background switcher"),
+        ("menu summon theme", "Theme menu"),
+        ("menu summon share", "Share"),
+        ("shell shell toggle omarchy.clipboard", "Clipboard manager"),
+        ("shell shell toggle omarchy.emojis", "Emojis"),
+        ("shell shell toggle omarchy.audio", "Audio"),
+        ("shell shell toggle omarchy.bluetooth", "Bluetooth"),
+        ("shell shell toggle omarchy.monitor", "Display"),
+        ("shell shell toggle omarchy.network", "Network"),
+        ("shell shell toggle omarchy.power", "Power"),
+    ];
+    let Action::Cmd { argv } = action else { return None };
+    // Turning it on or off is the same key, which flips it.
+    let line = crate::switch::of(argv).map_or_else(|| argv.clone(), |(switch, _)| switch.toggle()).join(" ");
+    let (_, does) = SAME.iter().find(|(command, _)| *command == line)?;
+    let (keys, does) = key_lines(listing).find(|(keys, named)| named == does && !keys.contains("XF86"))?;
+    Some((does.to_string(), keys.split(" / ").next().unwrap_or(keys).to_string()))
+}
+
+pub fn asks_why(question: &str) -> bool {
+    plain(question).starts_with("why ")
+}
+
+/// Something the desktop can be asked about.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Topic {
+    Switched(Switch),
+    Setting(&'static str),
+    Theme,
+    Themes,
+    Fonts,
+    Font,
+    TextSize,
+    Background,
+    BarPosition,
+    BarBackground,
+    DockPosition,
+    DockVisibility,
+    Corners,
+    Transparency,
+    Layout,
+    Gaps,
+    Animations,
+    Volume,
+    Bluetooth,
+    Network,
+    Band,
+    Dns,
+    Awake,
+    IdleTimes,
+    Brightness,
+    Power,
+    Battery,
+    BatteryLimit,
+    Version,
+    Browser,
+    Terminal,
+    Editor,
+    Scaling,
+    Resolution,
+    Reminders,
+    ClockStyle,
+    Now,
+    Touchpad,
+    Touchscreen,
+}
+
+use Topic::*;
+
+/// The words that name each. All words of one entry have to be there, and
+/// the entry with the most of them counts. Of two the same, the first.
+const NAMED: &[(Topic, &[&str])] = &[
+    (Themes, &["themes", "what themes", "which themes", "themes installed", "theme installed"]),
+    (Fonts, &["fonts", "fonts installed", "which fonts", "what fonts"]),
+    (TextSize, &["text size", "font size", "text big", "font big", "text large"]),
+    (Theme, &["theme", "color scheme", "colorscheme"]),
+    (Font, &["font", "typeface"]),
+    (BarBackground, &["bar background", "bar transparent", "bar glassy", "bar opaque"]),
+    (Background, &["wallpaper", "background"]),
+    (Switched(Switch::Bar), &["bar hidden", "bar shown", "bar visible", "bar showing", "bar on", "bar off"]),
+    (BarPosition, &["bar"]),
+    (
+        DockVisibility,
+        &[
+            "dock hidden",
+            "dock on",
+            "dock off",
+            "dock visible",
+            "dock shown",
+            "dock autohide",
+            "dock auto-hide",
+            "dock",
+        ],
+    ),
+    (
+        DockPosition,
+        &["where dock", "dock position", "dock side", "dock left", "dock right", "dock bottom", "dock top"],
+    ),
+    (Corners, &["corner", "corners radius", "rounding", "windows rounded", "window corners"]),
+    (Transparency, &["transparency", "windows transparent", "window transparent", "windows opaque"]),
+    (Layout, &["workspace layout", "window layout", "tiling layout", "default layout", "layout"]),
+    (Gaps, &["gaps", "window gaps"]),
+    (Switched(Switch::Square), &["square window", "square aspect"]),
+    (Animations, &["animations"]),
+    (Switched(Switch::Microphone), &["mic", "microphone", "mic muted", "microphone muted", "mic on", "mic off"]),
+    (
+        Switched(Switch::Speakers),
+        &[
+            "sound muted",
+            "volume muted",
+            "audio muted",
+            "muted",
+            "speakers muted",
+            "sound on",
+            "sound off",
+            "audio on",
+            "audio off",
+            "sound",
+        ],
+    ),
+    (Volume, &["volume", "loud"]),
+    (Switched(Switch::NightLight), &["night light", "nightlight", "blue light"]),
+    (
+        Switched(Switch::DoNotDisturb),
+        &[
+            "not disturb",
+            "dnd",
+            "notifications silenced",
+            "notifications",
+            "notifications muted",
+            "notifications on",
+            "notifications off",
+        ],
+    ),
+    (
+        IdleTimes,
+        &[
+            "screen lock",
+            "lock when",
+            "lock",
+            "locks",
+            "idle",
+            "lock timeout",
+            "screensaver start",
+            "when screensaver",
+            "how long screensaver",
+            "screen turn off",
+            "when screen off",
+        ],
+    ),
+    (Switched(Switch::Screensaver), &["screensaver", "screensaver on", "screensaver off"]),
+    (Awake, &["stay awake", "caffeine", "keep awake", "stay awake on"]),
+    (Bluetooth, &["bluetooth"]),
+    (Band, &["wifi band", "network band"]),
+    (Network, &["wifi", "network", "internet", "online", "ssid", "connected", "wifi signal"]),
+    (Dns, &["dns"]),
+    (Setting("input.kb_layout"), &["keyboard layout", "keyboard language", "layout keyboard use"]),
+    (Setting("keyboard.caps_lock"), &["caps lock", "capslock", "caps"]),
+    (Setting("input.repeat_rate"), &["key repeat", "repeat rate"]),
+    (Setting("input.repeat_delay"), &["repeat delay"]),
+    (Setting("input.touchpad.natural_scroll"), &["natural scrolling", "natural scroll", "scroll direction"]),
+    (Setting("input.touchpad.tap_to_click"), &["tap click", "tap to click"]),
+    (
+        Setting("input.sensitivity"),
+        &["mouse speed", "pointer speed", "cursor speed", "mouse sensitivity", "pointer sensitivity", "mouse fast"],
+    ),
+    (Setting("input.accel_profile"), &["mouse acceleration", "pointer acceleration", "acceleration"]),
+    (Setting("input.follow_mouse"), &["focus follow", "focus follows mouse"]),
+    (Setting("general.border_size"), &["border", "border size", "border width", "border thick"]),
+    (Setting("general.col.active_border"), &["border color", "color border"]),
+    (Setting("decoration.blur.enabled"), &["blur", "blur on"]),
+    (Setting("decoration.shadow.enabled"), &["shadows", "shadow"]),
+    (Setting("decoration.dim_inactive"), &["dimming", "windows dim", "inactive dim"]),
+    (Setting("misc.vrr"), &["vrr", "variable refresh", "adaptive sync", "freesync", "variable refresh rate"]),
+    (Setting("general.allow_tearing"), &["tearing"]),
+    (Setting("cursor.zoom_factor"), &["screen zoom", "zoom"]),
+    (Brightness, &["brightness", "screen bright", "bright"]),
+    (Power, &["power profile", "power mode", "performance mode", "power saver", "performance", "power saving"]),
+    (BatteryLimit, &["charge limit", "battery limit", "charging limit"]),
+    (Battery, &["battery", "charging", "charge", "battery left", "plugged in"]),
+    (Version, &["omarchy version", "version omarchy", "version"]),
+    (Browser, &["default browser", "browser default", "browser"]),
+    (Terminal, &["default terminal", "terminal"]),
+    (Editor, &["default editor", "editor"]),
+    (Scaling, &["scaling", "scale", "display scale", "monitor scale"]),
+    (Resolution, &["resolution", "refresh rate", "monitor resolution", "hz", "screen resolution"]),
+    (Reminders, &["reminder", "reminders", "reminders set"]),
+    (ClockStyle, &["clock format", "24 hour clock", "12 hour clock", "clock"]),
+    (Now, &["what time", "time is it", "what time is it", "what date", "what day", "date today"]),
+    (Touchscreen, &["touchscreen", "touch screen"]),
+    (Touchpad, &["touchpad", "trackpad", "touchpad on", "touchpad off", "touchpad disabled"]),
+    (Switched(Switch::Suspend), &["suspend menu", "suspend"]),
+];
+
+/// What a question is about, by its words.
+pub fn topic(question: &str) -> Option<Topic> {
+    let text = plain(question).replace("wi-fi", "wifi");
+    let said: Vec<&str> = text.split(' ').collect();
+    let stems: Vec<String> = split(&text).iter().map(|word| stem(word)).collect();
+    // `themes` is another question than `theme`, so an entry that has the
+    // very words goes first.
+    let mut best: Option<((usize, usize), Topic)> = None;
+    for (topic, entries) in NAMED {
+        for entry in *entries {
+            let words: Vec<&str> = entry.split(' ').collect();
+            if !words.iter().all(|word| stems.contains(&stem(word))) {
+                continue;
+            }
+            let exact = words.iter().filter(|word| said.contains(word)).count();
+            // The plural of these is the list of them.
+            if matches!(topic, Themes | Fonts) && exact < words.len() {
+                continue;
+            }
+            let rank = (words.len(), exact);
+            if best.is_none_or(|(held, _)| rank > held) {
+                best = Some((rank, *topic));
+            }
+        }
+    }
+    best.map(|(_, topic)| topic)
+}
+
+/// What an action of the model is about, for a question whose words did not
+/// say.
+pub fn topic_of(action: &Action) -> Option<Topic> {
+    let argv = match action {
+        Action::Cmd { argv } => argv,
+        Action::Set { key, .. } => {
+            return match key.as_str() {
+                "general.gaps_in" | "general.gaps_out" => Some(Gaps),
+                "idle.lock" | "idle.screensaver" => Some(IdleTimes),
+                "audio.volume" => Some(Volume),
+                key if key.starts_with("clock.") => Some(ClockStyle),
+                key => settings::find(key).filter(|setting| !settings::is_theme_color(setting)).map(|setting| Setting(setting.key)),
+            }
+        }
+        _ => return None,
+    };
+    if let Some(switch) = Switch::ALL.iter().find(|switch| switch.toggle() == *argv) {
+        return Some(if *switch == Switch::Gaps { Gaps } else { Switched(*switch) });
+    }
+    let line = argv.join(" ");
+    let table = [
+        ("theme set", Theme),
+        ("theme bg", Background),
+        ("font set", Font),
+        ("display text size", TextSize),
+        ("bar position", BarPosition),
+        ("bar background", BarBackground),
+        ("dock position", DockPosition),
+        ("dock autohide", DockVisibility),
+        ("hyprland corners", Corners),
+        ("hyprland window transparency", Transparency),
+        ("hyprland workspace layout", Layout),
+        ("hyprland monitor scaling", Scaling),
+        ("toggle animations", Animations),
+        ("toggle idle", Awake),
+        ("toggle touchpad", Touchpad),
+        ("toggle touchscreen", Touchscreen),
+        ("brightness display", Brightness),
+        ("audio output volume", Volume),
+        ("bluetooth power", Bluetooth),
+        ("network band", Band),
+        ("dns", Dns),
+        ("powerprofiles", Power),
+        ("reminder show", Reminders),
+        ("default browser", Browser),
+        ("default terminal", Terminal),
+        ("default editor", Editor),
+        ("launch about", Version),
+    ];
+    table.iter().find(|(start, _)| after(&line, &[start]).is_some()).map(|(_, topic)| *topic)
+}
+
+/// The desktop, for the length of one question.
+pub struct Desktop<'a> {
+    pub sys: &'a dyn System,
+    pub paths: &'a Paths,
+    pub lists: &'a Lists,
+}
+
+fn length(secs: i64) -> String {
+    let some = |n: i64, unit: &str| match n {
+        0 => String::new(),
+        1 => format!("1 {unit}"),
+        n => format!("{n} {unit}s"),
+    };
+    let all = [some(secs / 3600, "hour"), some(secs % 3600 / 60, "minute"), some(secs % 60, "second")];
+    all.iter().filter(|part| !part.is_empty()).cloned().collect::<Vec<_>>().join(" ")
+}
+
+impl Desktop<'_> {
+    fn run(&self, program: &str, args: &str) -> Option<String> {
+        let args: Vec<&str> = args.split(' ').collect();
+        let out = self.sys.run(program, &words(&args)).ok().filter(|out| out.ok)?;
+        let text = out.stdout.trim().to_string();
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// One line from an `omarchy` command that prints how a thing is.
+    fn says(&self, args: &str) -> Option<String> {
+        self.run("omarchy", args).filter(|text| !text.contains('\n') && text.len() < 200)
+    }
+
+    /// The same, but one of these words and nothing else.
+    fn one_of(&self, args: &str, known: &[&str]) -> Option<String> {
+        self.says(args).filter(|word| known.contains(&word.as_str()))
+    }
+
+    fn json(&self, program: &str, args: &str) -> Option<serde_json::Value> {
+        serde_json::from_str(&self.run(program, args)?).ok()
+    }
+
+    fn setting(&self, key: &str) -> Option<String> {
+        settings::now(settings::find(key)?, self.sys, self.paths)
+    }
+
+    /// Omarchy answers this one with how it ends, and prints nothing.
+    fn ends_well(&self, args: &str) -> Option<bool> {
+        let args: Vec<&str> = args.split(' ').collect();
+        let out = self.sys.run("omarchy", &words(&args)).ok()?;
+        (out.stdout.trim().is_empty() && out.stderr.trim().is_empty()).then_some(out.ok)
+    }
+
+    /// A sentence that is true now, or `None` when the desktop does not say.
+    pub fn tells(&self, topic: Topic) -> Option<String> {
+        const SIDES: &[&str] = &["top", "bottom", "left", "right"];
+        let on = |on: bool| if on { "on" } else { "off" };
+        Some(match topic {
+            Switched(switch) => format!("{}.", switch.being(switch.is_on(self.sys)?)),
+            Setting(key) => {
+                let setting = settings::find(key)?;
+                format!("{}: {}.", setting.name, settings::now(setting, self.sys, self.paths)?)
+            }
+            Theme => format!("The theme is {}.", self.says("theme current").filter(|name| name != "Unknown")?),
+            Themes if self.lists.themes.is_empty() => return None,
+            Themes => {
+                let now = self.says("theme current").map_or(String::new(), |now| format!(" The one in use is {now}."));
+                format!("{} themes are installed: {}.{now}", self.lists.themes.len(), self.lists.themes.join(", "))
+            }
+            Fonts if self.lists.fonts.is_empty() => return None,
+            Fonts => format!("{} fonts are installed: {}.", self.lists.fonts.len(), self.lists.fonts.join(", ")),
+            Font => format!("The font is {}.", self.says("font current")?),
+            TextSize => {
+                let line = self.says("display text size")?;
+                let size: String = line.strip_prefix("text size:")?.chars().filter(char::is_ascii_digit).collect();
+                if size.is_empty() {
+                    return None;
+                }
+                format!("The text size is {size}.")
+            }
+            Background => format!("The background is {}.", self.says("theme bg current").filter(|name| name != "Unknown")?),
+            BarPosition => {
+                let hidden = if Switch::Bar.is_on(self.sys) == Some(false) { ", and hidden" } else { "" };
+                format!("The bar is at the {}{hidden}.", self.one_of("bar position", SIDES)?)
+            }
+            BarBackground => match self.one_of("bar background", &["opaque", "glassy", "none"])?.as_str() {
+                "none" => "The bar has no background.".into(),
+                kind => format!("The bar background is {kind}."),
+            },
+            DockPosition => format!("The dock is at the {}.", self.one_of("dock position", SIDES)?),
+            DockVisibility => match self.says("dock visibility")?.as_str() {
+                "always" => "The dock always shows.".into(),
+                "first-app" => "The dock shows until a workspace has a window, then hides.".into(),
+                "hidden" => "The dock is hidden until you point at the edge.".into(),
+                "off" => "The dock is off.".into(),
+                _ => return None,
+            },
+            Corners => {
+                let kind = self.one_of("hyprland corners", &["theme", "sharp", "rounded"]);
+                let radius = self.setting("decoration.rounding");
+                match (kind.as_deref(), radius) {
+                    (Some("theme"), Some(radius)) => format!("The theme sets the window corners, with a radius of {radius} now."),
+                    (Some("theme"), None) => "The theme sets the window corners.".into(),
+                    (Some(kind), Some(radius)) => format!("Window corners are {kind}, with a radius of {radius}."),
+                    (Some(kind), None) => format!("Window corners are {kind}."),
+                    (None, Some(radius)) => format!("The corner radius is {radius}."),
+                    (None, None) => return None,
+                }
+            }
+            Transparency => format!("Windows are {}.", self.one_of("hyprland window transparency", &["opaque", "transparent", "glassy"])?),
+            Layout => format!(
+                "New workspaces use the {} layout.",
+                self.one_of("hyprland workspace layout default", &["dwindle", "scrolling", "floating"])?
+            ),
+            Gaps => {
+                if Switch::Gaps.is_on(self.sys) == Some(false) {
+                    return Some("Window gaps are off.".into());
+                }
+                let (inner, outer) = (self.setting("general.gaps_in")?, self.setting("general.gaps_out")?);
+                format!("Gaps are {inner} between windows and {outer} at the screen edge.")
+            }
+            Animations => format!("Animations are {}.", on(!self.ends_well("hyprland toggle enabled no-animations")?)),
+            Volume => {
+                let volume = self.setting("audio.volume")?;
+                let muted = if Switch::Speakers.is_on(self.sys) == Some(true) { ", and muted" } else { "" };
+                format!("The volume is {volume}{muted}.")
+            }
+            Bluetooth => format!("Bluetooth is {}.", on(self.ends_well("bluetooth power is-on")?)),
+            Network => {
+                let line = self.run("omarchy", "network status")?;
+                let mut fields = line.lines().next()?.split('\t');
+                match (fields.next()?, fields.next().unwrap_or("")) {
+                    ("wifi", name) if !name.is_empty() => match fields.next().filter(|signal| !signal.is_empty()) {
+                        Some(signal) => format!("You are on the Wi-Fi network {name}, with a signal of {}%.", signal.trim_end_matches('%')),
+                        None => format!("You are on the Wi-Fi network {name}."),
+                    },
+                    ("ethernet", _) => "You are connected by cable.".into(),
+                    ("disconnected", _) => "You are not connected to a network.".into(),
+                    _ => return None,
+                }
+            }
+            Band => format!("The Wi-Fi band is {}.", self.one_of("network band", &["auto", "2.4", "5", "6"])?),
+            Dns => format!("DNS is set to {}.", self.says("dns")?),
+            Awake => match self.json("omarchy", "toggle idle status")?["enabled"].as_bool()? {
+                true => "The computer stays awake. It does not lock by itself.".into(),
+                false => "Stay awake is off, so the computer locks when idle.".into(),
+            },
+            IdleTimes => {
+                let config = std::fs::read_to_string(self.paths.shell_json()).ok()?;
+                let config: serde_json::Value = serde_json::from_str(&config).ok()?;
+                let lock = length(config["idle"]["lock"].as_i64().filter(|secs| *secs > 0)?);
+                let awake = self.json("omarchy", "toggle idle status").and_then(|status| status["enabled"].as_bool());
+                if awake == Some(true) {
+                    return Some(format!("Stay awake is on, so the screen does not lock by itself. Without it, it locks after {lock}."));
+                }
+                match config["idle"]["screensaver"].as_i64().filter(|secs| *secs > 0) {
+                    Some(secs) if Switch::Screensaver.is_on(self.sys) != Some(false) => {
+                        format!("The screen locks after {lock}, and the screensaver starts after {}.", length(secs))
+                    }
+                    _ => format!("The screen locks after {lock}."),
+                }
+            }
+            Brightness => {
+                let level = self.says("brightness display")?;
+                let level: u32 = level.trim_end_matches('%').parse().ok()?;
+                format!("The screen is at {level}% brightness.")
+            }
+            Power => {
+                let profile = self.run("powerprofilesctl", "get")?;
+                match profile.as_str() {
+                    "power-saver" | "balanced" | "performance" => format!("The power profile is {profile}."),
+                    _ => return None,
+                }
+            }
+            Battery => {
+                let text = self.run("omarchy", "battery status --shell")?;
+                let field = |name: &str| {
+                    text.lines()
+                        .find_map(|line| line.strip_prefix(name)?.strip_prefix('\t'))
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                };
+                let percent = field("percentage")?.trim_end_matches('%');
+                let (state, time) = (field("state").unwrap_or(""), field("time"));
+                match (state, time) {
+                    ("discharging", Some(time)) => format!("The battery is at {percent}%, with {time} left."),
+                    ("charging", Some(time)) => format!("The battery is at {percent}% and full in {time}."),
+                    ("charging", None) => format!("The battery is at {percent}% and charging."),
+                    _ => format!("The battery is at {percent}%."),
+                }
+            }
+            BatteryLimit => match self.says("battery limit status")?.as_str() {
+                "on" => "The battery stops charging at its limit.".into(),
+                "off" => "The battery charges all the way.".into(),
+                "once" => "The battery charges all the way this once, then keeps to its limit.".into(),
+                "unsupported" => "This computer has no charge limit for the battery.".into(),
+                _ => return None,
+            },
+            Version => format!("This is Omarchy {}.", self.says("version")?),
+            Browser => format!("The default browser is {}.", self.says("default browser")?),
+            Terminal => format!("The default terminal is {}.", self.says("default terminal")?),
+            Editor => format!("The default editor is {}.", self.says("default editor")?),
+            Scaling => format!(
+                "The display scaling is {}.",
+                self.says("hyprland monitor scaling").filter(|scale| scale.parse::<f64>().is_ok())?
+            ),
+            Resolution => {
+                let monitors = self.json("hyprctl", "monitors -j")?;
+                let one = |monitor: &serde_json::Value| {
+                    let (name, wide, high) = (monitor["name"].as_str()?, monitor["width"].as_u64()?, monitor["height"].as_u64()?);
+                    Some(format!("{name} is {wide} by {high} at {} Hz", monitor["refreshRate"].as_f64()?.round()))
+                };
+                let all: Vec<String> = monitors.as_array()?.iter().filter_map(one).collect();
+                if all.is_empty() {
+                    return None;
+                }
+                format!("{}.", all.join(", and "))
+            }
+            Reminders => match self.json("omarchy", "reminder show --json")?["count"].as_u64()? {
+                0 => "No reminders are set.".into(),
+                1 => "One reminder is set. To see it, type: show the reminders".into(),
+                n => format!("{n} reminders are set. To see them, type: show the reminders"),
+            },
+            ClockStyle => {
+                let format = self.says("bar get omarchy.clock format")?;
+                let hours = if format.contains("AP") || format.contains("ap") { "12-hour" } else { "24-hour" };
+                let seconds = if format.contains("ss") { ", with seconds" } else { "" };
+                format!("The bar has a {hours} clock{seconds}.")
+            }
+            Now => {
+                let out = self.sys.run("date", &words(&["+%H:%M on %A, %-d %B %Y"])).ok().filter(|out| out.ok)?;
+                let now = out.stdout.trim();
+                if now.is_empty() {
+                    return None;
+                }
+                format!("It is {now}.")
+            }
+            Touchpad | Touchscreen => {
+                let kind = if topic == Touchpad { "touchpad" } else { "touchscreen" };
+                self.says(&format!("hw {kind}"))?;
+                let off = self.paths.home.join(format!(".local/state/omarchy/toggles/hypr/{kind}-disabled-name")).exists();
+                format!("The {kind} is {}.", on(!off))
+            }
+        })
+    }
+
+    /// What was asked about, for when it could not be read.
+    pub fn called(topic: Topic) -> String {
+        match topic {
+            Switched(Switch::Microphone) => "whether the microphone is muted".into(),
+            Switched(Switch::Speakers) => "whether the sound is muted".into(),
+            Switched(Switch::NightLight) => "whether the night light is on".into(),
+            Switched(Switch::DoNotDisturb) => "whether do not disturb is on".into(),
+            Switched(Switch::Screensaver) => "whether the screensaver is on".into(),
+            Switched(Switch::Suspend) => "whether Suspend is in the system menu".into(),
+            Switched(Switch::Bar) | BarPosition => "where the bar is".into(),
+            Switched(Switch::Gaps) | Gaps => "the window gaps".into(),
+            Switched(Switch::Square) => "the shape of a window on its own".into(),
+            Setting(key) => settings::find(key).map_or_else(|| "that setting".into(), |setting| format!("this setting: {}", setting.name)),
+            other => match other {
+                Theme => "the theme",
+                Themes => "the themes",
+                Fonts => "the fonts",
+                Font => "the font",
+                TextSize => "the text size",
+                Background => "the background",
+                BarBackground => "the bar background",
+                DockPosition => "where the dock is",
+                DockVisibility => "when the dock shows",
+                Corners => "the window corners",
+                Transparency => "how transparent windows are",
+                Layout => "the workspace layout",
+                Animations => "whether animations are on",
+                Volume => "the volume",
+                Bluetooth => "whether Bluetooth is on",
+                Network => "the network",
+                Band => "the Wi-Fi band",
+                Dns => "the DNS setting",
+                Awake => "whether the computer stays awake",
+                IdleTimes => "when the screen locks",
+                Brightness => "the brightness of this screen",
+                Power => "the power profile",
+                Battery => "a battery on this computer",
+                BatteryLimit => "the charge limit",
+                Version => "the version of Omarchy",
+                Browser => "the default browser",
+                Terminal => "the default terminal",
+                Editor => "the default editor",
+                Scaling => "the display scaling",
+                Resolution => "the resolution",
+                Reminders => "the reminders",
+                ClockStyle => "the clock",
+                Now => "the time",
+                Touchpad => "the touchpad",
+                Touchscreen => "the touchscreen",
+                _ => "that",
+            }
+            .into(),
+        }
+    }
+}
+
+pub const ABOUT: &str = "Type a change in plain words, such as \"bar at the bottom\", \"night light on\" or \"bind super+y to youtube\". \
+    You can also ask how something is set, or which key does something. /settings lists what Makase can change.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::fake::{temp_paths, FakeSystem};
+
+    const KEYS: &str = include_str!("../tests/fixtures/keys-4.6.2.txt");
+
+    /// A desktop that answers the way Omarchy 4.6.2 did in a virtual machine.
+    fn desktop() -> (FakeSystem, Paths, Lists) {
+        let sys = FakeSystem::default();
+        for (line, out) in [
+            ("omarchy theme current", "Tokyo Night\n"),
+            ("omarchy font current", "JetBrainsMono Nerd Font\n"),
+            ("omarchy theme bg current", "Sunset Lake\n"),
+            ("omarchy display text size", "text size: 12 (default) px\n"),
+            ("omarchy bar position", "top\n"),
+            ("omarchy bar background", "none\n"),
+            ("omarchy dock position", "bottom\n"),
+            ("omarchy dock visibility", "first-app\n"),
+            ("omarchy hyprland corners", "theme\n"),
+            ("omarchy hyprland window transparency", "opaque\n"),
+            ("omarchy hyprland workspace layout default", "dwindle\n"),
+            ("omarchy toggle nightlight --status", "{\"enabled\":false,\"temperature\":null}\n"),
+            ("omarchy-shell notifications isDnd", "off\n"),
+            ("omarchy toggle idle status", "{\"enabled\":false}\n"),
+            ("omarchy brightness display", "60%\n"),
+            ("powerprofilesctl get", "balanced\n"),
+            ("omarchy battery status --shell", "percentage\t82\nstate\tdischarging\ntime\t4h 10m\n"),
+            ("omarchy network status", "wifi\tHome\t70\t5180\n"),
+            ("omarchy version", "4.6.2-1\n"),
+            ("omarchy default browser", "chrome\n"),
+            ("omarchy default terminal", "foot\n"),
+            ("omarchy dns", "DHCP\n"),
+            ("omarchy hyprland monitor scaling", "1.25\n"),
+            ("omarchy reminder show --json", "{\"count\":0,\"reminders\":[]}\n"),
+            ("omarchy bar get omarchy.clock format", "dddd HH:mm\n"),
+            ("omarchy hw touchpad", "elan-touchpad\n"),
+            ("omarchy audio output sink", "alsa_output.pci\n"),
+            ("env LC_ALL=C pactl get-sink-mute alsa_output.pci", "Mute: no\n"),
+            ("wpctl get-volume @DEFAULT_AUDIO_SINK@", "Volume: 0.45\n"),
+            ("wpctl get-volume @DEFAULT_AUDIO_SOURCE@", "Volume: 1.00 [MUTED]\n"),
+            ("hyprctl getoption general:gaps_in -j", "{\"option\":\"general:gaps_in\",\"css\":\"5 5 5 5\",\"set\":true}"),
+            (
+                "hyprctl getoption general:gaps_out -j",
+                "{\"option\":\"general:gaps_out\",\"css\":\"10 10 10 10\",\"set\":true}",
+            ),
+            ("hyprctl getoption general:border_size -j", "{\"option\":\"general:border_size\",\"int\":2,\"set\":true}"),
+            ("hyprctl getoption decoration:rounding -j", "{\"option\":\"decoration:rounding\",\"int\":0,\"set\":true}"),
+            (
+                "hyprctl getoption decoration:blur:enabled -j",
+                "{\"option\":\"decoration:blur:enabled\",\"bool\":true,\"set\":true}",
+            ),
+            ("hyprctl getoption input:kb_layout -j", "{\"option\":\"input:kb_layout\",\"str\":\"us\",\"set\":true}"),
+            (
+                "hyprctl getoption input:kb_options -j",
+                "{\"option\":\"input:kb_options\",\"str\":\"caps:escape\",\"set\":true}",
+            ),
+            ("hyprctl getoption input:repeat_rate -j", "{\"option\":\"input:repeat_rate\",\"int\":40,\"set\":true}"),
+            ("hyprctl getoption input:touchpad:natural_scroll -j", "{\"option\":\"x\",\"bool\":true,\"set\":true}"),
+            ("hyprctl getoption input:touchpad:tap-to-click -j", "{\"option\":\"x\",\"bool\":true,\"set\":true}"),
+            ("hyprctl getoption misc:vrr -j", "{\"option\":\"misc:vrr\",\"int\":0,\"set\":false}"),
+            ("hyprctl monitors -j", "[{\"name\":\"eDP-1\",\"width\":2880,\"height\":1800,\"refreshRate\":120.002}]"),
+            ("date +%H:%M on %A, %-d %B %Y", "14:05 on Thursday, 24 December 2026\n"),
+        ] {
+            sys.reply(line, out);
+        }
+        // Nothing hidden, no flag for off set.
+        for flag in ["screensaver-off", "suspend-off", "bar-off"] {
+            sys.fail(&format!("omarchy toggle enabled {flag}"), "");
+        }
+        for flag in ["window-no-gaps", "single-window-aspect-ratio", "no-animations"] {
+            sys.fail(&format!("omarchy hyprland toggle enabled {flag}"), "");
+        }
+        let paths = temp_paths();
+        std::fs::create_dir_all(&paths.omarchy_dir).unwrap();
+        std::fs::write(paths.shell_json(), "{\"idle\":{\"lock\":300,\"screensaver\":150}}").unwrap();
+        let lists = Lists {
+            themes: vec!["Nord".into(), "Tokyo Night".into()],
+            fonts: vec!["JetBrainsMono Nerd Font".into()],
+        };
+        (sys, paths, lists)
+    }
+
+    /// The answer the words alone lead to. `None` is left to the model.
+    fn reply(question: &str) -> Option<String> {
+        let (sys, paths, lists) = desktop();
+        let desk = Desktop {
+            sys: &sys,
+            paths: &paths,
+            lists: &lists,
+        };
+        match asked(question) {
+            Asked::Change => panic!("{question}: taken for a change"),
+            Asked::State => desk.tells(topic(question)?),
+            Asked::Key(chord) => Some(key_does(&chord, KEYS)),
+            Asked::KeysFor(what) | Asked::HowTo(what) => keys_for(&what, KEYS),
+            Asked::Makase => Some(ABOUT.into()),
+            Asked::What => None,
+        }
+    }
+
+    #[test]
+    fn questions_get_true_answers() {
+        let mut wrong = Vec::new();
+        for (question, answer) in [
+            ("what theme am i using", "The theme is Tokyo Night."),
+            ("what theme is this", "The theme is Tokyo Night."),
+            ("which themes do i have", "2 themes are installed: Nord, Tokyo Night. The one in use is Tokyo Night."),
+            ("is bluetooth on?", "Bluetooth is on."),
+            ("what's my volume at", "The volume is 45%."),
+            ("how loud is it", "The volume is 45%."),
+            ("is the volume muted", "The sound is on."),
+            ("how much battery do i have left", "The battery is at 82%, with 4h 10m left."),
+            ("is the night light on", "The night light is off."),
+            ("which font is this", "The font is JetBrainsMono Nerd Font."),
+            ("what are my gaps set to", "Gaps are 5 between windows and 10 at the screen edge."),
+            ("are gaps on?", "Gaps are 5 between windows and 10 at the screen edge."),
+            ("gap size?", "Gaps are 5 between windows and 10 at the screen edge."),
+            ("what does super+k do", "SUPER + K: Keybindings."),
+            ("what is bound to super+shift+y", "SUPER + SHIFT + Y: YouTube."),
+            ("what's bound to super+f", "SUPER + F: Full screen."),
+            ("what does super+return do?", "SUPER + RETURN: Terminal."),
+            ("is super+ctrl+y taken", "SUPER + CTRL + Y does nothing yet."),
+            ("what key opens the browser", "Browser: SUPER SHIFT + RETURN or SUPER SHIFT + B"),
+            ("which key is the app launcher", "Apps: SUPER ALT + SPACE"),
+            ("what opens youtube", "YouTube: SUPER SHIFT + Y"),
+            ("what shortcut takes a screenshot", "Screenshot: PRINT or SUPER CTRL ALT + C"),
+            ("how do i take a screenshot", "Screenshot: PRINT or SUPER CTRL ALT + C"),
+            ("how do i close a window", "Close window: SUPER + W or SUPER + Q"),
+            ("how do i switch workspaces", "Switch to workspace 1: SUPER + 1, and so on"),
+            ("how do i move a window to another workspace", "Move window to workspace 1: SUPER SHIFT + 1, and so on"),
+            ("which wifi am i on", "You are on the Wi-Fi network Home, with a signal of 70%."),
+            ("am i on wifi", "You are on the Wi-Fi network Home, with a signal of 70%."),
+            ("am i in performance mode", "The power profile is balanced."),
+            ("which power profile is active", "The power profile is balanced."),
+            ("what version of omarchy is this", "This is Omarchy 4.6.2-1."),
+            ("how bright is the screen", "The screen is at 60% brightness."),
+            ("what brightness am i on", "The screen is at 60% brightness."),
+            ("is my mic muted?", "The microphone is muted."),
+            (
+                "when does the screen lock",
+                "The screen locks after 5 minutes, and the screensaver starts after 2 minutes 30 seconds.",
+            ),
+            (
+                "how long until it locks",
+                "The screen locks after 5 minutes, and the screensaver starts after 2 minutes 30 seconds.",
+            ),
+            ("what time is it", "It is 14:05 on Thursday, 24 December 2026."),
+            ("do i have any reminders set", "No reminders are set."),
+            ("did i set a reminder", "No reminders are set."),
+            ("what's the default browser", "The default browser is chrome."),
+            ("what's my scale set to", "The display scaling is 1.25."),
+            ("is do not disturb on", "Do not disturb is off."),
+            ("what's the resolution of this monitor", "eDP-1 is 2880 by 1800 at 120 Hz."),
+            ("is the dock hidden", "The dock shows until a workspace has a window, then hides."),
+            ("where is the dock", "The dock is at the bottom."),
+            ("where is the bar", "The bar is at the top."),
+            ("what's my keyboard layout", "Keyboard layout: us."),
+            ("is caps lock remapped", "Caps Lock: escape."),
+            ("what is caps lock set to", "Caps Lock: escape."),
+            ("are animations on", "Animations are on."),
+            ("is the touchpad disabled?", "The touchpad is on."),
+            ("is blur enabled?", "Blur behind windows: on."),
+            ("how big is the border", "Window border width: 2."),
+            ("what's the corner radius", "The theme sets the window corners, with a radius of 0 now."),
+            ("is tap to click on", "Tap to click: on."),
+            ("is natural scrolling on", "Natural scrolling on the touchpad: on."),
+            ("how fast is the key repeat", "Key repeat rate: 40."),
+            ("what's the text size", "The text size is 12."),
+            ("what is my dns", "DNS is set to DHCP."),
+            ("is stay awake on", "Stay awake is off, so the computer locks when idle."),
+            ("what is the clock format", "The bar has a 24-hour clock."),
+            ("is vrr on", "Variable refresh rate: off."),
+            ("what's my wallpaper", "The background is Sunset Lake."),
+            ("What\u{2019}s my wallpaper?", "The background is Sunset Lake."),
+            ("show the current theme", "The theme is Tokyo Night."),
+            ("current font", "The font is JetBrainsMono Nerd Font."),
+            ("current gaps", "Gaps are 5 between windows and 10 at the screen edge."),
+            ("bluetooth on?", "Bluetooth is on."),
+            ("what can you do", ABOUT),
+        ] {
+            let got = reply(question);
+            if got.as_deref() != Some(answer) {
+                wrong.push(format!("{question}: {got:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn what_the_words_do_not_settle_is_left_open() {
+        for question in [
+            "what's my ip address",
+            "is there an update for omarchy",
+            "how do i lock the screen",
+            "who wrote linux",
+            "what is a workspace",
+        ] {
+            assert_eq!(reply(question), None, "{question}");
+        }
+    }
+
+    #[test]
+    fn a_desktop_that_does_not_answer_is_not_made_up() {
+        let (sys, paths, lists) = (FakeSystem::default(), temp_paths(), Lists::default());
+        let desk = Desktop {
+            sys: &sys,
+            paths: &paths,
+            lists: &lists,
+        };
+        for (topic, _) in NAMED {
+            // These two read how a command ends, and a stand-in ends well.
+            // The switches have a test of their own.
+            if !matches!(topic, Bluetooth | Animations | Switched(_) | Gaps) {
+                assert_eq!(desk.tells(*topic), None, "{topic:?}");
+            }
+            assert!(!Desktop::called(*topic).is_empty());
+        }
+    }
+
+    #[test]
+    fn orders_stay_orders() {
+        for order in [
+            "turn on the night light",
+            "can you turn on the night light?",
+            "could you make the bar smaller",
+            "will you please mute the mic",
+            "how about tokyo night",
+            "what about a darker theme",
+            "why don't you move the bar down",
+            "when i type hide the pointer",
+            "when idle for 10 minutes lock the screen",
+            "where the bar is put the dock",
+            "do not disturb",
+            "do not disturb on",
+            "have the bar at the bottom",
+            "don't lock the screen",
+            "whichever theme is dark",
+            "show the reminders",
+            "nord",
+            "iso date on the clock",
+            "nord?",
+            "bar at the bottom?",
+            "show the bar",
+            "tell me in 5 minutes to call mom",
+        ] {
+            assert_eq!(asked(order), Asked::Change, "{order}");
+        }
+    }
+
+    #[test]
+    fn how_to_keeps_what_was_asked() {
+        assert_eq!(asked("How do I move the bar to the bottom?"), Asked::HowTo("move the bar to the bottom".into()));
+        assert_eq!(asked("is there a way to hide the dock"), Asked::HowTo("hide the dock".into()));
+        assert_eq!(asked("can i change the font"), Asked::HowTo("change the font".into()));
+    }
+
+    #[test]
+    fn a_key_is_named_only_for_the_very_same_thing() {
+        let cmd = |line: &str| Action::Cmd {
+            argv: line.split(' ').map(String::from).collect(),
+        };
+        let keys = |line: &str| shortcut(&cmd(line), KEYS).map(|(_, keys)| keys);
+        assert_eq!(keys("system lock").as_deref(), Some("SUPER CTRL + L"));
+        assert_eq!(keys("toggle bar hidden").as_deref(), Some("SUPER SHIFT + SPACE"));
+        assert_eq!(keys("hyprland window close all").as_deref(), Some("CTRL ALT + DELETE"));
+        assert_eq!(keys("bar position top"), None);
+        assert_eq!(keys("theme set Nord"), None);
+        assert_eq!(shortcut(&cmd("system lock"), ""), None);
+    }
+
+    /// Every setting has a word for each value the model may give it, so a
+    /// question about one can be told from its own reply.
+    #[test]
+    fn actions_name_what_they_are_about() {
+        let cmd = |line: &str| Action::Cmd {
+            argv: line.split(' ').map(String::from).collect(),
+        };
+        assert_eq!(topic_of(&cmd("toggle nightlight")), Some(Switched(Switch::NightLight)));
+        assert_eq!(topic_of(&cmd("bar position top")), Some(BarPosition));
+        assert_eq!(topic_of(&cmd("system lock")), None);
+        for setting in settings::SETTINGS {
+            let action = Action::Set {
+                key: setting.key.into(),
+                to: "on".into(),
+            };
+            assert!(topic_of(&action).is_some(), "{}", setting.key);
+        }
+    }
+}

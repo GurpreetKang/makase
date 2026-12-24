@@ -16,7 +16,10 @@ use crate::system::words;
 /// what the model made of it.
 fn dock(text: &str, hides: bool) -> &'static str {
     let said = parts(text);
-    let part = said.iter().map(|part| plain(part)).find(|part| has(part, &["dock"])).unwrap_or_else(|| plain(text));
+    let about: Vec<Vec<String>> = said.iter().map(|part| plain(part)).filter(|part| has(part, &["dock"])).collect();
+    // "Dock on the left, and hide the dock" says where it goes first.
+    let side = |part: &Vec<String>| has(part, &["left", "right", "top", "bottom"]);
+    let part = about.iter().find(|part| !side(part)).or(about.first()).cloned().unwrap_or_else(|| plain(text));
     let hiding = part
         .iter()
         .any(|word| word.starts_with("hid") || word.starts_with("autohid") || word.starts_with("auto-hid"));
@@ -107,6 +110,7 @@ mod tests {
             ("disable the dock", "off", "off", ""),
             ("get rid of the dock", "on", "off", ""),
             // The other part is about something else.
+            ("dock on the left, bar at the top, hide the dock", "on", "hidden", "on"),
             ("turn off bluetooth and show the dock", "off", "always", "off"),
         ] {
             let action = cmd(&format!("dock autohide {model}"));

@@ -271,6 +271,7 @@ struct Desk<'a> {
     lists: Lists,
     grammar: StaticGrammar,
     model: Model,
+    near: crate::answer::Near,
     stamp: Option<(std::path::PathBuf, u64, std::time::SystemTime)>,
 }
 
@@ -292,6 +293,7 @@ impl<'a> Desk<'a> {
             catalog: read.catalog,
             lists: read.lists,
             model,
+            near: crate::answer::Near::soon(),
             stamp,
             paths,
         })
@@ -333,7 +335,15 @@ impl<'a> Desk<'a> {
             self.stamp = stamp;
         }
         let loaded = Instant::now();
-        let (event, timing) = crate::answer(request, &self.model, &self.lists, &self.grammar, &self.catalog, self.sys)?;
+        let (event, timing) = crate::answer::Desk {
+            model: &self.model,
+            lists: &self.lists,
+            grammar: &self.grammar,
+            catalog: &self.catalog,
+            sys: self.sys,
+            near: &mut self.near,
+        }
+        .answer(request)?;
         if std::env::var_os("MAKASE_TIMING").is_some() {
             crate::report_timing(&timing, kept, [started, listed, loaded, Instant::now()]);
         }

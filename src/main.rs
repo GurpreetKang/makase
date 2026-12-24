@@ -4,6 +4,7 @@
 //! event per line from stdout.
 
 mod action;
+mod answer;
 mod apply;
 mod bind;
 mod cache;
@@ -34,6 +35,7 @@ mod session;
 mod settings;
 mod setup;
 mod slash;
+mod state;
 mod switch;
 mod system;
 mod talk;
@@ -42,6 +44,7 @@ mod threads;
 mod wire;
 
 use action::Action;
+use answer::{understand, Failed};
 use catalog::Catalog;
 use grammar::{Lists, StaticGrammar};
 use hints::Hints;
@@ -52,7 +55,6 @@ use request::Request;
 use serde_json::json;
 use setup::ModelState;
 use std::io::IsTerminal;
-use std::path::PathBuf;
 use std::time::Instant;
 use system::{words, Paths, RealSystem, System};
 
@@ -111,6 +113,8 @@ fn main() {
         }
         Some("grammar") => grammar_for_this_machine(&sys, 1, args.get(1).map(String::as_str).unwrap_or("")),
         Some("eval") if args.len() == 2 => eval(&args[1]),
+        // A row the box shows under something Makase does not do.
+        Some("open") if args.len() == 2 => open(&args[1], &sys),
         Some("find") if args.len() > 1 => find_out(&args[1..].join(" "), &sys),
         Some("policy") => {
             println!("{}", serde_json::to_string_pretty(&policy::export()).unwrap_or_default());
@@ -148,59 +152,6 @@ pub fn grammar_for(wire: u32, lists: &Lists) -> StaticGrammar {
     StaticGrammar::of(wire, lists, &|_| true)
 }
 
-/// Why a request has no actions.
-enum Failed {
-    /// The model could not run.
-    Model(String),
-    /// Its reply was not in the reply form. This is the reply.
-    Reply(String, String, model::Timing),
-    /// What the request asks for is refused, and this says why.
-    Refused(String, model::Timing),
-}
-
-/// What a request asks for, read by the model and settled against its words.
-/// `here` says which programs this machine has, and `dirs` where it has them.
-fn understand(typed: &str, model: &Model, lists: &Lists, grammar: &StaticGrammar, here: &dyn Fn(&str) -> bool, dirs: &[PathBuf]) -> Result<(Vec<Action>, model::Timing), Failed> {
-    let one = |typed: &str| -> Result<(Request, Vec<Action>, model::Timing), Failed> {
-        let request = Request::read(typed, lists, here);
-        let (reply, timing) = model.reply(lists, &grammar.for_request(&request.hints), &request.text).map_err(Failed::Model)?;
-        let actions = wire::parse_as(model.wire_version(), &reply, timing.ended != 0).map_err(|why| Failed::Reply(why, reply, timing))?;
-        let actions = request.settle(actions, dirs).map_err(|why| Failed::Refused(why, timing))?;
-        Ok((request, actions, timing))
-    };
-    let (request, actions, mut timing) = one(typed)?;
-    let Some(parts) = request.left_out(&actions) else { return Ok((actions, timing)) };
-    let mut replies = Vec::new();
-    for part in parts {
-        let actions = match one(&part) {
-            Ok((_, actions, more)) => {
-                timing.add(&more);
-                Some(actions)
-            }
-            Err(Failed::Model(why)) => return Err(Failed::Model(why)),
-            Err(_) => None,
-        };
-        replies.push((part, actions));
-    }
-    Ok((request.together(actions, replies), timing))
-}
-
-/// One request through the model and the planner. Returns the event that
-/// goes to the box. A plan is saved on the way, as the one on screen.
-fn answer(request: &str, model: &Model, lists: &Lists, grammar: &StaticGrammar, catalog: &Catalog, sys: &dyn System) -> Result<(serde_json::Value, model::Timing), String> {
-    let dirs = Paths::from_env()?.app_dirs;
-    // The model knows minutes and no time of day.
-    let request = clock::now().map_or_else(|| request.to_string(), |now| clock::as_minutes(request, now));
-    let (actions, timing) = match understand(&request, model, lists, grammar, &|name| bind::is_here(name, &dirs), &dirs) {
-        Ok(understood) => understood,
-        Err(Failed::Model(why) | Failed::Reply(why, ..) | Failed::Refused(why, _)) => return Err(why),
-    };
-    match fit::fit(&request, actions, catalog) {
-        Ok(actions) => Ok((outcome(&actions, catalog, sys)?, timing)),
-        Err(why) => Ok((json!({ "event": "handoff", "reason": why }), timing)),
-    }
-}
-
 /// The event for a request that needs no model, or `None` when the model
 /// should read it. See `slash` and `fast`. A plan is built and saved as for
 /// any other request.
@@ -228,6 +179,17 @@ fn shortcut(request: &str, lists: &Lists, catalog: &Catalog, sys: &dyn System) -
         Some(actions) => outcome(&actions, catalog, sys).map(Some),
         None => Ok(None),
     }
+}
+
+/// Opens a menu or a page of the manual that a search found.
+fn open(what: &str, sys: &dyn System) -> Result<(), String> {
+    let argv = find::opening(what, &Paths::from_env()?)?;
+    let out = sys.run("omarchy", &argv).map_err(|why| format!("could not start omarchy: {why}"))?;
+    if !out.ok {
+        return Err(format!("omarchy {} did not work", argv.join(" ")));
+    }
+    tell(json!({ "event": "opened" }));
+    Ok(())
 }
 
 /// Prints what the search finds for a few words, with the scores.
@@ -346,7 +308,15 @@ fn ask(request: &str, sys: &dyn System) -> Result<(), String> {
     }
     let model = Model::open(Some(&paths))?;
     let loaded = Instant::now();
-    let (event, timing) = answer(request, &model, &lists, &grammar_for(model.wire_version(), &lists), &catalog, sys)?;
+    let (event, timing) = answer::Desk {
+        model: &model,
+        lists: &lists,
+        grammar: &grammar_for(model.wire_version(), &lists),
+        catalog: &catalog,
+        sys,
+        near: &mut answer::Near::later(),
+    }
+    .answer(request)?;
     println!("{event}");
     if std::env::var_os("MAKASE_TIMING").is_some() {
         report_timing(&timing, kept, [started, listed, loaded, Instant::now()]);
@@ -588,12 +558,16 @@ fn eval(file: &str) -> Result<(), String> {
         // and the fix-ups around the model count too. Whatever form the model
         // writes, the score is taken on the JSON form, which the test files
         // are written in. No program counts as installed here.
+        let mut unsure = false;
         let (reply, timing) = match fast::for_machine(&typed, &lists, &|_| true) {
             Some(actions) => (wire::render(&actions), model::Timing::default()),
             None => {
                 let grammar = StaticGrammar::of(model.wire_version(), &lists, &|_| true);
                 match understand(&typed, &model, &lists, &grammar, &|_| false, &[]) {
-                    Ok((actions, timing)) => (wire::render(&actions), timing),
+                    Ok(understood) => {
+                        unsure = answer::doubt(&typed, &understood).is_some();
+                        (wire::render(&understood.actions), understood.timing)
+                    }
                     Err(Failed::Refused(why, timing)) => (json!({ "refused": why }).to_string(), timing),
                     Err(Failed::Reply(_, reply, timing)) => (reply, timing),
                     Err(Failed::Model(why)) => return Err(why),
@@ -612,6 +586,7 @@ fn eval(file: &str) -> Result<(), String> {
                 "steps": timing.steps,
                 "kept_tokens": timing.kept_tokens,
                 "sureness": timing.sureness,
+                "unsure": unsure,
             })
         );
     }

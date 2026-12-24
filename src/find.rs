@@ -170,7 +170,7 @@ pub struct Index {
 }
 
 /// A word without its ending, so `recording` finds `record`.
-fn stem(word: &str) -> String {
+pub fn stem(word: &str) -> String {
     let word = word.strip_suffix("'s").unwrap_or(word);
     for ending in ["ings", "ing", "ers", "er", "ies", "ied", "es", "ed", "s", "e"] {
         if let Some(rest) = word.strip_suffix(ending) {
@@ -187,7 +187,8 @@ fn is_empty_word(word: &str) -> bool {
     WORDS.get_or_init(|| EMPTY.split_whitespace().collect()).contains(word)
 }
 
-fn split(text: &str) -> Vec<String> {
+/// The words of `text`, in small letters.
+pub fn split(text: &str) -> Vec<String> {
     text.to_lowercase()
         .replace("wi-fi", "wifi")
         .replace('\u{2019}', "'")

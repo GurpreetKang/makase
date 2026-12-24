@@ -1,0 +1,598 @@
+//! From the words of a request to the event the box shows: a plan, an answer
+//! to a question, or where to find what Makase does not do.
+
+use crate::action::Action;
+use crate::catalog::Catalog;
+use crate::find::{Index, Row};
+use crate::fit;
+use crate::grammar::{Lists, StaticGrammar};
+use crate::model::{Model, Timing};
+use crate::plan::changes;
+use crate::policy::Tier;
+use crate::request::{self, Request};
+use crate::state::{self, Asked, Desktop};
+use crate::switch::{self, plain, Switch};
+use crate::system::{words, Paths, RealSystem, System};
+use crate::wire::{self, is_talk};
+use crate::{bind, clock};
+use serde_json::{json, Value};
+use std::cell::OnceCell;
+use std::path::PathBuf;
+
+/// Below this the model may have written something else than was meant. On
+/// the test files 3 in 100 right replies are below it, and most replies to
+/// requests that Makase cannot carry out.
+const SURE: f64 = 0.9;
+
+/// Why a request has no actions.
+pub enum Failed {
+    /// The model could not run.
+    Model(String),
+    /// Its reply was not in the reply form. This is the reply.
+    Reply(String, String, Timing),
+    /// What the request asks for is refused, and this says why.
+    Refused(String, Timing),
+}
+
+/// What the model made of a request.
+pub struct Understood {
+    pub actions: Vec<Action>,
+    pub timing: Timing,
+    /// A part of the request that the actions say nothing about.
+    pub left: Option<String>,
+    /// A number of the request is in no action.
+    pub lost: bool,
+}
+
+/// True when the model wrote these and was not sure of them. No steps means
+/// no model was asked.
+fn is_unsure(timing: &Timing) -> bool {
+    timing.steps > 0 && timing.sureness < SURE
+}
+
+fn says_nothing(actions: &[Action]) -> bool {
+    actions.is_empty() || actions.iter().any(is_talk)
+}
+
+/// What a request asks for, read by the model and settled against its words.
+/// `here` says which programs this machine has, and `dirs` where it has them.
+pub fn understand(typed: &str, model: &Model, lists: &Lists, grammar: &StaticGrammar, here: &dyn Fn(&str) -> bool, dirs: &[PathBuf]) -> Result<Understood, Failed> {
+    let one = |typed: &str| -> Result<(Request, Vec<Action>, Timing), Failed> {
+        let request = Request::read(typed, lists, here);
+        let (reply, timing) = model.reply(lists, &grammar.for_request(&request.hints), &request.text).map_err(Failed::Model)?;
+        let actions = wire::parse_as(model.wire_version(), &reply, timing.ended != 0).map_err(|why| Failed::Reply(why, reply, timing))?;
+        let actions = request.settle(actions, dirs).map_err(|why| Failed::Refused(why, timing))?;
+        Ok((request, actions, timing))
+    };
+    let (request, actions, mut timing) = one(typed)?;
+    let whole = |actions: Vec<Action>, timing| {
+        Ok(Understood {
+            lost: request.lost_a_number(&actions),
+            actions,
+            timing,
+            left: None,
+        })
+    };
+    let parts = request.clauses();
+    // One reply holds three settings, so a longer list is read part by part.
+    // So is one where the reply has fewer changes than the request has parts.
+    let fits = !request.shares_a_verb()
+        && !request.lost_a_number(&actions)
+        && !says_nothing(&actions)
+        && changes(&actions) >= parts.len()
+        && !is_unsure(&timing)
+        && request.left_out(&actions).is_none();
+    if parts.len() < 2 || fits || actions.iter().any(request::is_reminder) {
+        return whole(actions, timing);
+    }
+    // "No sound, restart audio" and "the wifi is stuck, restart it" say what
+    // is wrong and then what to do about it.
+    let first = plain(&parts[0]);
+    let last = plain(&parts[parts.len() - 1]);
+    let ails = first[0] == "no" || first.iter().any(|word| ["is", "are", "isn't", "too", "keeps"].contains(&word.as_str()));
+    let cure = first[0] == "no" || last.iter().any(|word| ["it", "them", "restart"].contains(&word.as_str()));
+    if parts.len() == 2 && ails && cure && !says_nothing(&actions) && !is_unsure(&timing) {
+        return whole(actions, timing);
+    }
+    let sureness = timing.sureness;
+    let mut replies: Vec<(String, Option<(Vec<Action>, bool)>)> = Vec::new();
+    for part in parts {
+        let reply = match one(&part) {
+            Ok((_, actions, more)) => {
+                timing.add(&more);
+                Some((actions, !is_unsure(&more)))
+            }
+            Err(Failed::Model(why)) => return Err(Failed::Model(why)),
+            Err(_) => None,
+        };
+        replies.push((part, reply));
+    }
+    // Each part was understood on its own.
+    if replies
+        .iter()
+        .all(|(_, reply)| reply.as_ref().is_some_and(|(actions, sure)| *sure && !says_nothing(actions)))
+    {
+        let mut all: Vec<Action> = Vec::new();
+        for action in replies.into_iter().filter_map(|(_, reply)| reply).flat_map(|(actions, _)| actions) {
+            if !all.contains(&action) {
+                all.push(action);
+            }
+        }
+        // The parts were sure, whatever the reply to the whole was.
+        timing.sureness = 1.0;
+        return whole(all, timing);
+    }
+    timing.sureness = sureness;
+    if request.left_out(&actions).is_some() {
+        let replies = replies.into_iter().map(|(part, reply)| (part, reply.map(|(actions, _)| actions))).collect();
+        return whole(request.together(actions, replies), timing);
+    }
+    // The reply says there is too much. The part that was not clear is the
+    // one to look at.
+    if request::is_too_many(&actions) {
+        let unclear = replies
+            .iter()
+            .find(|(_, reply)| !reply.as_ref().is_some_and(|(actions, sure)| *sure && !says_nothing(actions)));
+        if let Some((part, _)) = unclear {
+            return whole(vec![request::not_understood(part)], timing);
+        }
+    }
+    // A part that means something of its own and is not in the plan.
+    let left = replies.into_iter().find_map(|(part, reply)| match reply {
+        Some((own, true)) if !says_nothing(&actions) && !own.iter().all(|action| actions.contains(action)) => Some(part),
+        _ => None,
+    });
+    Ok(Understood {
+        lost: request.lost_a_number(&actions),
+        actions,
+        timing,
+        left,
+    })
+}
+
+/// Why the user should look twice at a plan.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Doubt {
+    /// The model was not sure.
+    Guess,
+    /// The request says what not to do, which the model reads past.
+    Not,
+    /// A part of the request is not in the plan.
+    Left(String),
+}
+
+impl Doubt {
+    fn write(&self, event: &mut Value) {
+        event["unsure"] = match self {
+            Doubt::Guess => "guess",
+            Doubt::Not => "not",
+            Doubt::Left(_) => "left",
+        }
+        .into();
+        if let Doubt::Left(part) = self {
+            event["left"] = part.as_str().into();
+        }
+        // The box asks for a second Enter. One from before this version does
+        // too, as it goes by the tier.
+        event["tier"] = json!(Tier::Confirm);
+    }
+}
+
+/// True for an action that turns something off or leaves it be, as a request
+/// with a "no" in it most often asks for.
+fn turns_off(text: &str, action: &Action) -> bool {
+    match action {
+        Action::Cmd { argv } => {
+            let off = ["off", "disable", "stay-awake", "opaque", "none", "sharp", "always", "hidden", "default"];
+            let ends = ["stop", "clear"];
+            switch::of(argv).is_some()
+                || argv.last().is_some_and(|word| ends.iter().any(|end| word.ends_with(end)))
+                || argv.last().is_some_and(|word| off.contains(&word.as_str()))
+                || argv.first().is_some_and(|word| word == "dock")
+                // "I don't like this wallpaper".
+                || argv.last().is_some_and(|word| word == "next") && text.to_lowercase().contains("like")
+                || Switch::ALL.iter().any(|switch| switch.toggle() == *argv && switch.wanted(text).is_some())
+        }
+        Action::Set { to, .. } => ["off", "0", "0s", "auto", "flat", "reset"].contains(&to.as_str()) || to.starts_with(['-', 'd']),
+        Action::Unbind { .. } => true,
+        _ => false,
+    }
+}
+
+/// True for an action that carries a name or a text of the request as it was
+/// typed. The model is often unsure where such a text ends or how a name it
+/// has never seen goes on, and what it copied is there to read.
+fn copies(text: &str, action: &Action) -> bool {
+    let text = text.to_lowercase();
+    let there = |word: &str| word.len() > 2 && text.contains(&word.to_lowercase());
+    match action {
+        Action::Cmd { argv } => {
+            let line = argv.join(" ");
+            let named = ["reminder ", "dock pin ", "dock unpin ", "theme install ", "theme bg set "]
+                .iter()
+                .any(|start| line.starts_with(start));
+            named && argv.last().is_some_and(|word| there(word)) && (!line.starts_with("reminder") || text.contains("remind"))
+        }
+        Action::Bind { label, .. } => there(label),
+        _ => false,
+    }
+}
+
+/// Whether the request says what not to do in a way the plan may have missed.
+pub fn negated(text: &str, actions: &[Action]) -> bool {
+    let said = plain(text);
+    let has = |word: &str| said.iter().any(|other| other == word);
+    let runs = |phrase: &str| {
+        let phrase: Vec<&str> = phrase.split(' ').collect();
+        said.windows(phrase.len()).any(|words| words == phrase)
+    };
+    if [
+        "anything but",
+        "but not",
+        "except",
+        "apart from",
+        "leave alone",
+        "without touching",
+        "without changing",
+        "instead of",
+        "rather than",
+    ]
+    .iter()
+    .any(|phrase| runs(phrase))
+        || has("leave") && has("alone")
+    {
+        return true;
+    }
+    // "No", "without" and "disable" name what to turn off, which the model
+    // was taught.
+    let not = ["don't", "dont", "never", "stop", "shouldn't", "won't"].iter().any(|word| has(word))
+        || runs("no longer")
+        || said.windows(3).any(|words| words[0] == "do" && words[1] == "not" && words[2] != "disturb")
+        || said
+            .windows(2)
+            .any(|words| ["should", "must", "can", "but", ""].contains(&words[0].as_str()) && words[1] == "not")
+        || said.first().is_some_and(|word| word == "not");
+    // In quotes, or after "remind me to", the words are the user's own text.
+    not && !actions.iter().any(request::is_reminder) && !actions.iter().all(|action| turns_off(text, action))
+}
+
+/// True when the request says what is wrong and not what to do, and the plan
+/// is more than the usual cure. "The touchpad stopped working" came out as
+/// turning it off.
+fn only_complains(text: &str, actions: &[Action]) -> bool {
+    let said = plain(text);
+    let has = |list: &[&str]| said.iter().any(|word| list.contains(&word.as_str()));
+    let ails = has(&[
+        "won't",
+        "wont",
+        "isn't",
+        "isnt",
+        "aren't",
+        "doesn't",
+        "doesnt",
+        "can't",
+        "cant",
+        "stopped",
+        "missing",
+        "disappeared",
+        "broken",
+        "keeps",
+        "gone",
+    ]);
+    let states = has(&["is", "are"]) && !has(&["should", "when", "that", "which"]);
+    let too = has(&["too"]);
+    if !ails && !states && !too {
+        return false;
+    }
+    let cures = |action: &Action| match action {
+        Action::Cmd { argv } => {
+            let last = argv.last().map_or("", String::as_str);
+            argv[0] == "restart" || argv[0] == "reminder" || too && ["up", "down", "raise", "lower", "+10%", "10%-"].contains(&last)
+        }
+        Action::Set { to, .. } => too && (to.starts_with("up") || to.starts_with("down")),
+        _ => true,
+    };
+    !actions.iter().all(cures)
+}
+
+pub fn doubt(text: &str, understood: &Understood) -> Option<Doubt> {
+    if says_nothing(&understood.actions) {
+        None
+    } else if negated(text, &understood.actions) {
+        Some(Doubt::Not)
+    } else if let Some(part) = &understood.left {
+        Some(Doubt::Left(part.clone()))
+    } else {
+        if understood.lost || only_complains(text, &understood.actions) {
+            return Some(Doubt::Guess);
+        }
+        let copied = understood.actions.iter().all(|action| copies(text, action));
+        (is_unsure(&understood.timing) && !copied).then_some(Doubt::Guess)
+    }
+}
+
+/// The keys of this desktop and the search over them, the menu and the
+/// manual. Reading the keys takes Omarchy a while, so a session starts on it
+/// as the box opens.
+pub struct Near {
+    reading: Option<std::thread::JoinHandle<Option<String>>>,
+    keys: OnceCell<Option<String>>,
+    index: OnceCell<Index>,
+}
+
+fn read_keys(sys: &dyn System) -> Option<String> {
+    let out = sys.run("omarchy", &words(&["menu", "keybindings", "--print"])).ok()?;
+    (out.ok && !out.stdout.trim().is_empty()).then_some(out.stdout)
+}
+
+impl Near {
+    /// Nothing is read until it is asked for.
+    pub fn later() -> Near {
+        Near {
+            reading: None,
+            keys: OnceCell::new(),
+            index: OnceCell::new(),
+        }
+    }
+
+    pub fn soon() -> Near {
+        Near {
+            reading: std::thread::Builder::new().spawn(|| read_keys(&RealSystem)).ok(),
+            ..Near::later()
+        }
+    }
+
+    /// The keys, if they are here by now. A plan does not wait for them.
+    fn at_hand(&mut self) -> Option<&str> {
+        if self.reading.as_ref().is_some_and(std::thread::JoinHandle::is_finished) {
+            let read = self.reading.take().and_then(|thread| thread.join().ok()).flatten();
+            let _ = self.keys.set(read);
+        }
+        self.keys.get()?.as_deref()
+    }
+
+    fn keys(&mut self, sys: &dyn System) -> Option<&str> {
+        if let Some(thread) = self.reading.take() {
+            let _ = self.keys.set(thread.join().ok().flatten());
+        }
+        self.keys.get_or_init(|| read_keys(sys)).as_deref()
+    }
+
+    pub fn search(&mut self, text: &str, sys: &dyn System, paths: &Paths) -> Vec<Row> {
+        self.keys(sys);
+        let keys = self.keys.get().and_then(|keys| keys.as_deref());
+        self.index.get_or_init(|| Index::new(paths, keys)).search(text)
+    }
+}
+
+/// What it takes to answer one request.
+pub struct Desk<'a> {
+    pub model: &'a Model,
+    pub lists: &'a Lists,
+    pub grammar: &'a StaticGrammar,
+    pub catalog: &'a Catalog,
+    pub sys: &'a dyn System,
+    pub near: &'a mut Near,
+}
+
+/// Words to read, and nothing to apply. A box from before answers shows it as
+/// it shows a question.
+fn answer(text: &str) -> Value {
+    json!({ "event": "question", "kind": "answer", "text": text })
+}
+
+impl Desk<'_> {
+    fn found(&mut self, text: &str, paths: &Paths, mut event: Value) -> Value {
+        let rows = self.near.search(text, self.sys, paths);
+        if !rows.is_empty() {
+            event["found"] = json!(rows);
+        }
+        event
+    }
+
+    /// One request through the model and the planner. Returns the event that
+    /// goes to the box. A plan is saved on the way, as the one on screen.
+    pub fn answer(&mut self, request: &str) -> Result<(Value, Timing), String> {
+        let paths = Paths::from_env()?;
+        match state::asked(request) {
+            Asked::Change => self.change(request, &paths),
+            Asked::Makase => Ok((answer(state::ABOUT), Timing::default())),
+            // A key may have been bound a moment ago, so this one is not kept.
+            Asked::Key(chord) => match read_keys(self.sys) {
+                Some(keys) => Ok((answer(&state::key_does(&chord, &keys)), Timing::default())),
+                None => Err("could not read the current keybindings".into()),
+            },
+            Asked::KeysFor(what) => {
+                if let Some(keys) = self.near.keys(self.sys).and_then(|keys| state::keys_for(&what, keys)) {
+                    return Ok((answer(&keys), Timing::default()));
+                }
+                let (known, timing) = self.known(&what, &paths)?;
+                let keys = self.near.keys(self.sys).unwrap_or("");
+                let line = known
+                    .iter()
+                    .find_map(|action| state::shortcut(action, keys).map(|(does, chord)| format!("{does}: {chord}")));
+                let event = match line {
+                    Some(line) => answer(&line),
+                    None => self.found(&what, &paths, answer("No key for that was found.")),
+                };
+                Ok((event, timing))
+            }
+            Asked::HowTo(what) => {
+                if let Some(keys) = self.near.keys(self.sys).and_then(|keys| state::keys_for(&what, keys)) {
+                    return Ok((answer(&keys), Timing::default()));
+                }
+                self.change(&what, &paths)
+            }
+            Asked::What => {
+                let event = self.found(request, &paths, answer("Makase only answers questions about how this desktop is set."));
+                Ok((event, Timing::default()))
+            }
+            Asked::State => self.state(request, &paths),
+        }
+    }
+
+    /// The model's actions for a question, when it is sure of them.
+    fn known(&self, text: &str, paths: &Paths) -> Result<(Vec<Action>, Timing), String> {
+        match understand(text, self.model, self.lists, self.grammar, &|name| bind::is_here(name, &paths.app_dirs), &paths.app_dirs) {
+            Ok(understood) if !is_unsure(&understood.timing) => Ok((understood.actions, understood.timing)),
+            Ok(Understood { timing, .. }) | Err(Failed::Reply(_, _, timing) | Failed::Refused(_, timing)) => Ok((Vec::new(), timing)),
+            Err(Failed::Model(why)) => Err(why),
+        }
+    }
+
+    fn state(&mut self, request: &str, paths: &Paths) -> Result<(Value, Timing), String> {
+        let (topic, timing) = match state::topic(request) {
+            Some(topic) => (Some(topic), Timing::default()),
+            None => {
+                let (known, timing) = self.known(request, paths)?;
+                (known.iter().find_map(state::topic_of), timing)
+            }
+        };
+        let desktop = Desktop {
+            sys: self.sys,
+            paths,
+            lists: self.lists,
+        };
+        let event = match topic.map(|topic| (topic, desktop.tells(topic))) {
+            Some((_, Some(told))) if state::asks_why(request) => answer(&format!("Makase cannot tell why. {told}")),
+            Some((_, Some(told))) => answer(&told),
+            Some((topic, None)) => {
+                let text = format!("Makase could not read {}.", Desktop::called(topic));
+                self.found(request, paths, answer(&text))
+            }
+            None => self.found(request, paths, answer("Makase cannot answer that.")),
+        };
+        Ok((event, timing))
+    }
+
+    fn change(&mut self, request: &str, paths: &Paths) -> Result<(Value, Timing), String> {
+        // The model knows minutes and no time of day.
+        let request = clock::now().map_or_else(|| request.to_string(), |now| clock::as_minutes(request, now));
+        let understood = understand(
+            &request,
+            self.model,
+            self.lists,
+            self.grammar,
+            &|name| bind::is_here(name, &paths.app_dirs),
+            &paths.app_dirs,
+        );
+        let understood = match understood {
+            Ok(understood) => understood,
+            Err(Failed::Model(why) | Failed::Reply(why, ..) | Failed::Refused(why, _)) => return Err(why),
+        };
+        let doubt = doubt(&request, &understood);
+        let timing = understood.timing;
+        // The model was taught a limit of three, and this one is higher.
+        let read = if request::is_too_many(&understood.actions) {
+            vec![Action::Handoff {
+                reason: request::ONE_BY_ONE.into(),
+            }]
+        } else {
+            understood.actions
+        };
+        let actions = match fit::fit(&request, read, self.catalog) {
+            Ok(actions) => actions,
+            Err(why) => return Ok((json!({ "event": "handoff", "reason": why }), timing)),
+        };
+        let mut event = crate::outcome(&actions, self.catalog, self.sys)?;
+        let kind = event["event"].as_str().unwrap_or("").to_string();
+        // With no idea at all the question back is no help on its own.
+        let blank = kind == "question" && event["text"] == request::WHAT;
+        if kind == "proposal" {
+            if let Some(doubt) = &doubt {
+                doubt.write(&mut event);
+            } else if let [action] = actions.as_slice() {
+                if let Some((_, keys)) = self.near.at_hand().and_then(|keys| state::shortcut(action, keys)) {
+                    event["shortcut"] = keys.into();
+                }
+            }
+        }
+        let event = if kind == "handoff" || blank || doubt == Some(Doubt::Guess) {
+            self.found(&request, paths, event)
+        } else {
+            event
+        };
+        Ok((event, timing))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cmd(line: &str) -> Action {
+        Action::Cmd {
+            argv: line.split(' ').map(String::from).collect(),
+        }
+    }
+
+    fn set(key: &str, to: &str) -> Action {
+        Action::Set { key: key.into(), to: to.into() }
+    }
+
+    #[test]
+    fn a_no_that_the_plan_may_have_missed_is_seen() {
+        for (text, actions, missed) in [
+            ("don't restart, just log out", vec![cmd("system reboot"), cmd("system logout")], true),
+            ("don't mute the mic", vec![cmd("audio input mute")], true),
+            ("stop opening slack at startup", vec![Action::Start { program: "slack".into() }], true),
+            ("leave the bar alone but turn the gaps off", vec![cmd("toggle fullscreen desktop off")], true),
+            ("anything but tokyo night", vec![cmd("theme set Tokyo Night")], true),
+            ("don't use the performance profile", vec![cmd("powerprofiles set autodetect performance")], true),
+            ("don't lock the screen", vec![cmd("toggle idle stay-awake")], false),
+            ("i don't want blur", vec![set("decoration.blur.enabled", "off")], false),
+            ("stop dimming inactive windows", vec![set("decoration.dim_inactive", "off")], false),
+            ("do not show the bar", vec![cmd("toggle bar")], false),
+            ("don't hide the cursor", vec![set("cursor.hide_on_key_press", "off")], false),
+            ("i no longer want super+m to open music", vec![Action::Unbind { keys: "SUPER + M".into() }], false),
+            ("stop hiding the dock", vec![cmd("dock autohide off")], false),
+            ("do not disturb on", vec![cmd("toggle notification silencing")], false),
+            ("turn on do not disturb", vec![cmd("toggle notification silencing")], false),
+            ("remind me in 5 minutes to not forget the oven", vec![cmd("reminder 5 not")], false),
+            ("remind me in 5 minutes don't forget the oven", vec![cmd("reminder 5 oven")], false),
+            ("don't change my wallpaper", vec![cmd("theme bg next")], true),
+            ("i don't like this wallpaper", vec![cmd("theme bg next")], false),
+            ("move the bar to the bottom", vec![cmd("bar position bottom")], false),
+            ("no animations", vec![cmd("toggle animations off")], false),
+        ] {
+            assert_eq!(negated(text, &actions), missed, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_complaint_is_no_order() {
+        for (text, action, missed) in [
+            ("touchpad stopped working", cmd("toggle touchpad off"), true),
+            ("bluetooth won't connect", cmd("bluetooth power off"), true),
+            ("windows are see through", cmd("hyprland window transparency transparent"), true),
+            ("the touchpad is too sensitive", cmd("toggle touchpad off"), true),
+            ("the wifi is stuck", cmd("restart wifi"), false),
+            ("the screen is too bright", cmd("brightness display 10%-"), false),
+            ("the pointer is too slow", set("input.sensitivity", "up"), false),
+            ("turn off the touchpad", cmd("toggle touchpad off"), false),
+        ] {
+            assert_eq!(only_complains(text, &[action]), missed, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_doubt_asks_for_a_second_enter() {
+        let mut event = json!({ "event": "proposal", "tier": "apply" });
+        Doubt::Left("dim it".into()).write(&mut event);
+        assert_eq!(event, json!({ "event": "proposal", "tier": "confirm", "unsure": "left", "left": "dim it" }));
+        let read = |sureness: f64, steps: i32| Understood {
+            actions: vec![cmd("system lock")],
+            timing: Timing {
+                sureness,
+                steps,
+                ..Timing::default()
+            },
+            left: None,
+            lost: false,
+        };
+        assert_eq!(doubt("lock", &read(0.5, 3)), Some(Doubt::Guess));
+        assert_eq!(doubt("lock", &read(0.95, 3)), None);
+        // No model was asked.
+        assert_eq!(doubt("lock", &read(0.0, 0)), None);
+    }
+}

@@ -10,11 +10,15 @@ use crate::renames::Rename;
 use crate::settings;
 use crate::switch::{self, Switch};
 use crate::system::{words, Paths, System};
-use crate::wire::{is_talk, MAX_ACTIONS};
+use crate::wire::is_talk;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// One change. A plan has up to three, applied in order.
+/// The most changes in one plan. One reply of the model holds three, and a
+/// longer request is read part by part.
+pub const MOST: usize = 8;
+
+/// One change. A plan has a few of them, applied in order.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Step {
     pub action: Action,
@@ -402,8 +406,8 @@ pub fn build(id: &str, actions: &[Action], catalog: &Catalog, sys: &dyn System, 
         [] => return Err("there is nothing to do".into()),
         [Action::Ask { question }] => return Ok(Outcome::Question(short(question))),
         [Action::Handoff { reason }] => return Ok(Outcome::Handoff(short(reason))),
-        _ if changes(actions) > MAX_ACTIONS || actions.iter().any(is_talk) => {
-            return Err(format!("Makase makes up to {MAX_ACTIONS} changes at a time"));
+        _ if changes(actions) > MOST || actions.iter().any(is_talk) => {
+            return Err(format!("Makase makes up to {MOST} changes at a time"));
         }
         _ => {}
     }
@@ -535,7 +539,7 @@ mod tests {
         std::fs::write(paths.hypr_dir.join("looknfeel.lua"), "").unwrap();
         let catalog = Catalog::from_json(OMARCHY_4_5).unwrap();
         assert!(matches!(build("a1", &both, &catalog, &sys, &paths), Ok(Outcome::Plan(plan)) if plan.steps.len() == 4));
-        assert!(build("a1", &apart, &catalog, &sys, &paths).unwrap_err().contains("up to 3"));
+        assert!(matches!(build("a1", &apart, &catalog, &sys, &paths), Ok(Outcome::Plan(plan)) if plan.steps.len() == 4));
     }
 
     const OMARCHY_4_5: &str = include_str!("../tests/fixtures/commands-4.5.0.json");
@@ -804,8 +808,9 @@ mod tests {
         assert_eq!(p.steps[2].detail, "o.launch_on_start(\"slack\")");
         assert_eq!(p.replaces, None);
 
-        let four = vec![cmd("toggle nightlight"); 4];
-        assert!(build_on(OMARCHY_4_5, &four, &sys, &paths).unwrap_err().contains("up to 3"));
+        let nine = vec![cmd("toggle nightlight"); MOST + 1];
+        assert!(build_on(OMARCHY_4_5, &nine, &sys, &paths).unwrap_err().contains("up to 8"));
+        assert!(build_on(OMARCHY_4_5, &nine[1..], &sys, &paths).is_ok());
         let mixed = [cmd("toggle nightlight"), Action::Ask { question: "ok?".into() }];
         assert!(build_on(OMARCHY_4_5, &mixed, &sys, &paths).is_err());
         assert!(build_on(OMARCHY_4_5, &[], &sys, &paths).is_err());
