@@ -4,11 +4,11 @@
 use crate::action::{Action, BindTarget};
 use crate::bind;
 use crate::catalog::Catalog;
-use crate::fit::{self, Sound};
 use crate::menu;
 use crate::policy::{self, Arg, Rule, Tier};
 use crate::renames::Rename;
 use crate::settings;
+use crate::switch::{self, Switch};
 use crate::system::{words, Paths, System};
 use crate::wire::{is_talk, MAX_ACTIONS};
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,25 @@ pub struct Step {
     /// unless this Omarchy renamed the command or moved the menu entry.
     #[serde(skip)]
     pub runs: Vec<String>,
+    /// The desktop is that way now, so there is nothing to run.
+    #[serde(skip)]
+    pub already: bool,
+}
+
+impl Step {
+    /// `being` is how the desktop is, such as `The night light is on`.
+    fn done_already(action: &Action, being: &str) -> Step {
+        Step {
+            action: action.clone(),
+            tier: Tier::Apply,
+            summary: format!("{being} already"),
+            detail: "nothing to run".into(),
+            replaces: None,
+            renamed: None,
+            runs: Vec::new(),
+            already: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,32 +224,28 @@ fn spelled_here(argv: &[String], catalog: &Catalog, paths: &Paths) -> Result<Vec
     Ok(catalog.modern(argv))
 }
 
-/// Mutes or unmutes. Omarchy has one command that flips it, so that one runs
-/// when it is the other way now, and nothing runs when it is that way already.
-fn mute_step(action: &Action, sound: Sound, muted: bool, catalog: &Catalog, sys: &dyn System, paths: &Paths) -> Result<Step, String> {
-    let (toggle, rule) = command(&sound.toggle(), catalog, paths)?;
-    let (name, verb) = (sound.name(), if muted { "Mute" } else { "Unmute" });
-    let state = sound.is_muted(sys);
-    let already = state == Some(muted);
+/// Turns something on or off that Omarchy can only flip. The command runs when
+/// it is the other way now, and nothing runs when it is that way already.
+fn switch_step(action: &Action, switch: Switch, on: bool, catalog: &Catalog, sys: &dyn System, paths: &Paths) -> Result<Step, String> {
+    let (toggle, rule) = command(&switch.toggle(), catalog, paths)?;
+    let state = switch.is_on(sys);
+    if state == Some(on) {
+        return Ok(Step::done_already(action, switch.being(on)));
+    }
     Ok(Step {
         // Unread, it may go the wrong way, and the user should know.
         tier: if state.is_none() { Tier::Confirm } else { policy::tier(rule, &toggle) },
         summary: match state {
-            Some(_) if already => format!("The {name} is {} already", if muted { "muted" } else { "on" }),
-            Some(_) => format!("{verb} the {name}"),
-            None => format!("Mute or unmute the {name}. Makase could not read which it is now"),
+            Some(_) => switch.doing(on).into(),
+            None => format!("{}. Makase could not read which it is now", switch.unread()),
         },
-        detail: if already { "nothing to run".into() } else { format!("omarchy {}", toggle.join(" ")) },
+        detail: format!("omarchy {}", toggle.join(" ")),
         replaces: None,
         renamed: None,
-        runs: if already { Vec::new() } else { toggle },
+        runs: toggle,
+        already: false,
         action: action.clone(),
     })
-}
-
-/// True for a step that has nothing to change.
-fn is_done_already(step: &Step) -> bool {
-    matches!(&step.action, Action::Cmd { argv } if fit::mute(argv).is_some()) && step.runs.is_empty()
 }
 
 /// Settings that one word in a request sets together, such as "gaps 12".
@@ -258,8 +273,8 @@ fn step(action: &Action, catalog: &Catalog, sys: &dyn System, paths: &Paths, bin
     match action {
         Action::Ask { .. } | Action::Handoff { .. } => Err("a question cannot be mixed with changes".into()),
         Action::Cmd { argv } => {
-            if let Some((sound, muted)) = fit::mute(argv) {
-                return mute_step(action, sound, muted, catalog, sys, paths);
+            if let Some((switch, on)) = switch::of(argv) {
+                return switch_step(action, switch, on, catalog, sys, paths);
             }
             let (argv, rule) = command(argv, catalog, paths)?;
             let runs = spelled_here(&argv, catalog, paths)?;
@@ -272,6 +287,7 @@ fn step(action: &Action, catalog: &Catalog, sys: &dyn System, paths: &Paths, bin
                 replaces: None,
                 renamed: catalog.renamed(&argv),
                 runs,
+                already: false,
                 action: Action::Cmd { argv },
             })
         }
@@ -315,6 +331,7 @@ fn step(action: &Action, catalog: &Catalog, sys: &dyn System, paths: &Paths, bin
                 replaces,
                 renamed: None,
                 runs: Vec::new(),
+                already: false,
                 action: Action::Bind { keys, label, target },
             })
         }
@@ -328,6 +345,7 @@ fn step(action: &Action, catalog: &Catalog, sys: &dyn System, paths: &Paths, bin
                 replaces: Some(replaces),
                 renamed: None,
                 runs: Vec::new(),
+                already: false,
                 action: Action::Unbind { keys },
             })
         }
@@ -349,6 +367,7 @@ fn step(action: &Action, catalog: &Catalog, sys: &dyn System, paths: &Paths, bin
                 replaces: None,
                 renamed: None,
                 runs: Vec::new(),
+                already: false,
                 action: Action::Set {
                     key: setting.key.into(),
                     to: to.clone(),
@@ -364,6 +383,7 @@ fn step(action: &Action, catalog: &Catalog, sys: &dyn System, paths: &Paths, bin
                 replaces: None,
                 renamed: None,
                 runs: Vec::new(),
+                already: false,
                 action: action.clone(),
             })
         }
@@ -398,7 +418,7 @@ pub fn build(id: &str, actions: &[Action], catalog: &Catalog, sys: &dyn System, 
         }
         steps.push(next);
     }
-    if steps.iter().all(is_done_already) {
+    if steps.iter().all(|step| step.already) {
         let said: Vec<String> = steps.iter().map(|step| format!("{}.", step.summary)).collect();
         return Ok(Outcome::Question(said.join(" ")));
     }

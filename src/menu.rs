@@ -47,6 +47,59 @@ pub fn entry_here(route: &str, paths: &Paths) -> Option<String> {
     [Some(route), moved].into_iter().flatten().find(|id| there.contains(*id)).map(String::from)
 }
 
+/// One entry, as far as a search needs it.
+#[derive(Debug, Clone, Default)]
+pub struct Entry {
+    pub label: String,
+    pub description: String,
+    pub aliases: Vec<String>,
+    /// Choosing it does something. Without this it is a menu of its own.
+    pub runs: bool,
+}
+
+/// The entries of the menu with their ids, the user's own last. An entry that
+/// is in both files counts as the user wrote it. Empty when there is no menu.
+pub fn entries(paths: &Paths) -> Vec<(String, Entry)> {
+    let mut all: Vec<(String, Entry)> = Vec::new();
+    let read = |path: &std::path::PathBuf| std::fs::read_to_string(path).ok().and_then(|text| listed(&text)).unwrap_or_default();
+    let ours = paths.menus.iter().map(read).find(|entries| !entries.is_empty()).unwrap_or_default();
+    for (id, entry) in ours.into_iter().chain(read(&paths.user_menu)) {
+        match all.iter_mut().find(|(known, _)| *known == id) {
+            Some(known) => known.1 = entry,
+            None => all.push((id, entry)),
+        }
+    }
+    all
+}
+
+fn listed(text: &str) -> Option<Vec<(String, Entry)>> {
+    let root: serde_json::Value = serde_json::from_str(&plain_json(text)).ok()?;
+    let root = root.as_object()?;
+    let entries = root.get("items").and_then(|items| items.as_object()).unwrap_or(root);
+    let text = |entry: &serde_json::Value, field: &str| entry.get(field).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let read = |(id, entry): (&String, &serde_json::Value)| {
+        let label = text(entry, "label");
+        (!label.is_empty()).then(|| {
+            let read = Entry {
+                label,
+                description: text(entry, "description"),
+                aliases: aliases(entry),
+                runs: ["action", "provider", "target"].iter().any(|field| entry.get(field).is_some()),
+            };
+            (id.clone(), read)
+        })
+    };
+    Some(entries.iter().filter_map(read).collect())
+}
+
+fn aliases(entry: &serde_json::Value) -> Vec<String> {
+    match entry.get("aliases") {
+        Some(serde_json::Value::Array(list)) => list.iter().filter_map(|alias| alias.as_str()).map(String::from).collect(),
+        Some(serde_json::Value::String(one)) => vec![one.clone()],
+        _ => Vec::new(),
+    }
+}
+
 /// Every id and alias of the menu: Omarchy's own entries and the ones the
 /// user added.
 fn ids(paths: &Paths) -> Option<HashSet<String>> {
@@ -63,14 +116,11 @@ fn parse(text: &str) -> Option<HashSet<String>> {
     let entries = root.get("items").and_then(|items| items.as_object()).unwrap_or(root);
     let mut ids = HashSet::new();
     for (id, entry) in entries {
-        let Some(entry) = entry.as_object() else { continue };
+        if !entry.is_object() {
+            continue;
+        }
         ids.insert(id.clone());
-        let aliases = match entry.get("aliases") {
-            Some(serde_json::Value::Array(list)) => list.iter().filter_map(|alias| alias.as_str()).collect(),
-            Some(serde_json::Value::String(one)) => vec![one.as_str()],
-            _ => Vec::new(),
-        };
-        ids.extend(aliases.into_iter().map(|alias| alias.to_lowercase().replace('_', "-")));
+        ids.extend(aliases(entry).into_iter().map(|alias| alias.to_lowercase().replace('_', "-")));
     }
     Some(ids)
 }

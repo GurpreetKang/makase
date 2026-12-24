@@ -2,13 +2,13 @@
 
 use crate::action::Action;
 use crate::files;
-use crate::fit;
 use crate::journal::{self, Entry, Undo};
 use crate::lua;
 use crate::plan::{Plan, Step};
 use crate::policy::{self, Revert, Rule};
 use crate::renames::Rename;
 use crate::settings::{self, Edit, LineEdit};
+use crate::switch;
 use crate::system::{words, Paths, System};
 use std::path::Path;
 
@@ -275,11 +275,9 @@ fn add_line(path: std::path::PathBuf, lua: &str, tag: &str, sys: &dyn System) ->
 /// were made.
 fn run_step(step: &Step, tag: &str, sys: &dyn System, paths: &Paths) -> Result<Landed, String> {
     match &step.action {
-        // Already the way it should be, or one flip away from it.
-        Action::Cmd { argv } if fit::mute(argv).is_some() => {
-            if step.runs.is_empty() {
-                return Ok(Landed::default());
-            }
+        _ if step.already => Ok(Landed::default()),
+        // One flip away from the way it should be.
+        Action::Cmd { argv } if switch::of(argv).is_some() => {
             omarchy(sys, &step.runs)?;
             Ok(vec![Undo::Run { argv: step.runs.clone() }].into())
         }

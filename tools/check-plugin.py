@@ -103,7 +103,7 @@ with tempfile.TemporaryDirectory() as out:
         extra = sorted(str(f.relative_to(built)) for f in built.rglob("*.qml") if str(f.relative_to(built)) not in published["entryPoints"].values())
         if extra:
             problems.append(f"published folder has QML files the manifest does not name: {', '.join(extra)}")
-        for needed in ["bin/makase", "bin/x86_64/makase", "bin/aarch64/makase", "i18n/en.json", "LICENSE", "README.md"]:
+        for needed in ["bin/makase", "bin/x86_64/makase", "bin/aarch64/makase", "i18n/en.json", "LICENSE", "NOTICE", "README.md"]:
             if not (built / needed).is_file():
                 problems.append(f"published folder has no {needed}")
         # bin/makase starts the binary for this machine: called by its path as

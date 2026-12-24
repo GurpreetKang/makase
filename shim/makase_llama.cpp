@@ -62,6 +62,8 @@ struct mk_timing {
     // request were still there from the one before.
     int32_t steps;
     int32_t kept_tokens;
+    // How likely the model held the token it was least sure of, from 0 to 1.
+    double sureness;
 };
 
 }  // extern "C"
@@ -259,6 +261,17 @@ static llama_token allowed(llama_sampler *grammar, llama_token_data *data, size_
     }
     *lead = top == nullptr || next == nullptr ? INFINITY : top->logit - next->logit;
     return top == nullptr ? -1 : top->id;
+}
+
+// How likely the model held `choice`, out of every token there is. The grammar
+// has no part in this. A model that wanted to write something the grammar
+// forbids was made to say something else, and that counts as doubt.
+static double share_of(const float *logits, int32_t n_vocab, llama_token choice) {
+    double all = 0.0;
+    for (llama_token id = 0; id < n_vocab; ++id) {
+        all += std::exp((double) logits[id] - (double) logits[choice]);
+    }
+    return 1.0 / all;
 }
 
 // The next token of the reply. `tie`, if given, tells whether another choice
@@ -610,6 +623,7 @@ int32_t mk_generate(mk_model *m, const char *prefix, const char *request, const 
             timing->threads = m->n_threads;
             timing->steps = 0;
             timing->kept_tokens = 0;
+            timing->sureness = 1.0;
         }
         if (out_cap > 0) {
             out[0] = '\0';
@@ -623,6 +637,7 @@ int32_t mk_generate(mk_model *m, const char *prefix, const char *request, const 
     int32_t n_out = 0;
     int32_t n_steps = 0;
     int64_t t_prompt = 0;
+    double sureness = 1.0;
     bool ended = false;
     llama_sampler *rules = nullptr;
     // The reply is written with guesses first. If two choices were as good as
@@ -638,6 +653,7 @@ int32_t mk_generate(mk_model *m, const char *prefix, const char *request, const 
             }
             n_kept = 0;
             n_out = 0;
+            sureness = 1.0;
             reply.clear();
             llama_sampler_free(rules);
             rules = nullptr;
@@ -686,6 +702,7 @@ int32_t mk_generate(mk_model *m, const char *prefix, const char *request, const 
             if (token < 0 || tie) {
                 break;
             }
+            sureness = std::min(sureness, share_of(logits, n_vocab, token));
             // Under a grammar the end mark can only be picked once a whole
             // reply is written.
             if (llama_vocab_is_eog(m->vocab, token)) {
@@ -738,6 +755,7 @@ int32_t mk_generate(mk_model *m, const char *prefix, const char *request, const 
         timing->threads = m->n_threads;
         timing->steps = n_steps;
         timing->kept_tokens = n_kept;
+        timing->sureness = sureness;
     }
     if (reply.size() + 1 > out_cap) {
         fail(err, err_cap, "the reply is too long");

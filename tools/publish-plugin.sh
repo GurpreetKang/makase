@@ -57,7 +57,7 @@ assemble() { # <x86_64 binary> <aarch64 binary> <dir>
   sed "s|\"ui/|\"ui-$tag/|" plugin/manifest.json > "$dir/manifest.json"
   [ "$(grep -c "\"ui-$tag/" "$dir/manifest.json")" = "$(grep -c '"ui/' plugin/manifest.json)" ] || { echo "manifest.json entry points were not rewritten" >&2; exit 1; }
   cp plugin/i18n/*.json "$dir/i18n/"
-  cp LICENSE "$dir/LICENSE"
+  cp LICENSE NOTICE "$dir/"
   if [ -f media/preview.png ]; then cp media/preview.png "$dir/preview.png"; fi
   install -m 755 plugin/bin/makase "$dir/bin/makase"
   install -m 755 "$x86_64" "$dir/bin/x86_64/makase"

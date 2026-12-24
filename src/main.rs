@@ -14,6 +14,7 @@ mod clock;
 mod draft;
 mod fast;
 mod files;
+mod find;
 mod fit;
 mod grammar;
 mod guard;
@@ -33,6 +34,7 @@ mod session;
 mod settings;
 mod setup;
 mod slash;
+mod switch;
 mod system;
 mod talk;
 #[cfg_attr(not(feature = "llama"), allow(dead_code))]
@@ -109,6 +111,7 @@ fn main() {
         }
         Some("grammar") => grammar_for_this_machine(&sys, 1, args.get(1).map(String::as_str).unwrap_or("")),
         Some("eval") if args.len() == 2 => eval(&args[1]),
+        Some("find") if args.len() > 1 => find_out(&args[1..].join(" "), &sys),
         Some("policy") => {
             println!("{}", serde_json::to_string_pretty(&policy::export()).unwrap_or_default());
             return;
@@ -225,6 +228,19 @@ fn shortcut(request: &str, lists: &Lists, catalog: &Catalog, sys: &dyn System) -
         Some(actions) => outcome(&actions, catalog, sys).map(Some),
         None => Ok(None),
     }
+}
+
+/// Prints what the search finds for a few words, with the scores.
+fn find_out(text: &str, sys: &dyn System) -> Result<(), String> {
+    let keys = sys.run("omarchy", &words(&["menu", "keybindings", "--print"])).ok().filter(|out| out.ok);
+    let index = find::Index::new(&Paths::from_env()?, keys.as_ref().map(|out| out.stdout.as_str()));
+    for text in text.split(" / ") {
+        println!("{text}");
+        for (score, row) in index.scored(text) {
+            println!("  {score:5.1} {:?} {} {}", row.place, row.title, row.keys.as_deref().or(row.open.as_deref()).unwrap_or(""));
+        }
+    }
+    Ok(())
 }
 
 /// What `MAKASE_TIMING` prints for one request. `at` is when the request
@@ -595,6 +611,7 @@ fn eval(file: &str) -> Result<(), String> {
                 "threads": timing.threads,
                 "steps": timing.steps,
                 "kept_tokens": timing.kept_tokens,
+                "sureness": timing.sureness,
             })
         );
     }

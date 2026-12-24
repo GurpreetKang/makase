@@ -43,11 +43,15 @@ pub struct Timing {
     pub steps: i32,
     /// How much of the request was still there from the one before it.
     pub kept_tokens: i32,
+    /// How likely the model held the token it was least sure of, from 0 to 1.
+    /// 0 with `steps` at 0 only says that no model was asked.
+    pub sureness: f64,
 }
 
 impl Timing {
     /// Counts another run of the model for the same request.
     pub fn add(&mut self, more: &Timing) {
+        self.sureness = self.sureness.min(more.sureness);
         self.prompt_tokens += more.prompt_tokens;
         self.cached_tokens += more.cached_tokens;
         self.output_tokens += more.output_tokens;
