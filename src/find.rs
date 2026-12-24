@@ -119,7 +119,7 @@ const ALSO: &[(&str, &str)] = &[
 /// that lacks it.
 const FIRST: &[(&str, &[&str])] = &[
     (
-        "resolution refresh hdr portrait landscape rotate rotated 144hz 120hz 60hz 165hz",
+        "monitor monitors resolution refresh hdr portrait landscape rotate rotated 144hz 120hz 60hz 165hz",
         &["key:Display", "manual:monitors"],
     ),
     ("wifi internet vpn ethernet mac hotspot", &["key:Network", "manual:networking"]),

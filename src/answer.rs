@@ -502,7 +502,12 @@ impl Desk<'_> {
             Ok(actions) => actions,
             Err(why) => return Ok((json!({ "event": "handoff", "reason": why }), timing)),
         };
-        let mut event = crate::outcome(&actions, self.catalog, self.sys)?;
+        let mut event = match crate::outcome(&actions, self.catalog, self.sys) {
+            // Omarchy moves and drops things between releases. What is gone
+            // from its place may still be somewhere else.
+            Err(why) if why.starts_with("this Omarchy") => json!({ "event": "handoff", "reason": why.replacen('t', "T", 1) + "." }),
+            other => other?,
+        };
         let kind = event["event"].as_str().unwrap_or("").to_string();
         // With no idea at all the question back is no help on its own.
         let blank = kind == "question" && event["text"] == request::WHAT;
