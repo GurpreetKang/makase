@@ -258,7 +258,8 @@ pub fn keys_for(what: &str, listing: &str) -> Option<String> {
     let said: Vec<String> = split(what).iter().map(|word| stem(word)).collect();
     // The fewest words that were not asked for, then the most that were.
     // Of ten workspaces, the first.
-    let mut best: Option<((usize, usize, bool), &str, Vec<&str>)> = None;
+    type Rank = (usize, usize, bool);
+    let mut best: Option<(Rank, &str, Vec<&str>)> = None;
     for (keys, does) in key_lines(listing) {
         let has: Vec<String> = split(does).iter().map(|word| stem(word)).collect();
         if !need.iter().all(|word| has.contains(word)) {

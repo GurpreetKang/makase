@@ -51,10 +51,13 @@ for file in sorted(plugin.rglob("*")):
 used = set()
 for file in sorted(plugin.glob("ui/*.qml")):
     text = file.read_text()
-    used |= set(re.findall(r'strings\.t\("([^"]+)"\)', text))
-    # Keys picked at run time: strings.t(flag ? "a" : "b")
-    for pair in re.findall(r'strings\.t\([^)"]*\? "([^"]+)" : "([^"]+)"\)', text):
-        used |= set(pair)
+    # Every quoted word inside strings.t(...), so also strings.t(flag ? "a" : "b").
+    for start in re.finditer(r"strings\.t\(", text):
+        depth, at = 1, start.end()
+        while depth:
+            depth += {"(": 1, ")": -1}.get(text[at], 0)
+            at += 1
+        used |= set(re.findall(r'(?<!== )"([a-z][\w.]*)"', text[start.end() : at]))
     if panel not in text and file.name == "Makase.qml":
         problems.append(f"{file.name}: the plugin id {panel} is not in the file")
 for key in sorted(used - set(strings)):

@@ -215,6 +215,28 @@ class BoxTest(unittest.TestCase):
         self.assertEqual(self.box.ran, [])
         self.assertEqual(self.box.asked[-1]["text"], "lock itx")
 
+    def test_typing_brings_back_a_session_that_left_while_idle(self):
+        self.box.session.setProperty("running", False)
+        self.box.session.exited.emit(0, 0)
+        QTest.qWait(30)
+        self.box.type("lock it")
+        self.assertTrue(self.box.session.property("running"))
+        QTest.qWait(PAUSE)
+        self.assertEqual(self.box.asked[-1]["text"], "lock it")
+        self.box.answer()
+        QTest.qWait(READ)
+        self.box.enter()
+        self.assertEqual(self.box.ran, ["apply ab12"])
+
+    def test_typing_does_not_start_one_that_failed(self):
+        self.box.session.setProperty("running", False)
+        self.box.session.exited.emit(1, 0)
+        QTest.qWait(30)
+        self.box.type("lock it")
+        QTest.qWait(PAUSE)
+        self.assertFalse(self.box.session.property("running"))
+        self.assertEqual(self.box.asked, [])
+
     def test_a_late_answer_for_older_words_is_dropped(self):
         self.box.type("lock it")
         QTest.qWait(PAUSE)

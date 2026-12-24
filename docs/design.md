@@ -77,7 +77,7 @@ makase session
 {"op":"quit"}
 ```
 
-One JSON object per line goes in and one event per line comes out. The events are the ones `ask` prints, with the request's `seq` added. The box counts its requests and drops any answer whose number is not the last one it sent, so an answer to text that has since been edited never reaches the screen.
+One JSON object per line goes in and one event per line comes out. The events are the ones `ask` prints, with the request's `seq` added. The box counts its requests and drops any answer whose number is not the last one it sent, so an answer to text that has since been edited never reaches the screen. A request with a newer one already waiting behind it is not worked out at all and gets `{"event":"skipped"}`.
 
 - A session only plans. It has no op that applies or undoes, and it refuses the typed undo phrasings. `makase apply` and `makase undo` stay processes of their own, started by Enter, because they must outlive the box.
 - A line may be 16 KB long. A longer one gets an error event and the session reads on from the next line.

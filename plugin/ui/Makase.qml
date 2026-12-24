@@ -204,6 +204,8 @@ Item {
       else if (root.waitingSession) root.cancelWait()
       return
     }
+    // A request the typing had moved past. A newer one is on its way.
+    if (event.event === "skipped") return
     if (!root.waitingSession || event.seq !== root.requestSeq) return
     root.waitingSession = false
     busyTimer.stop()
@@ -516,7 +518,7 @@ Item {
   }
 
   // A box left open gives the model's memory back after a minute without a
-  // request. The next request starts a new session.
+  // request. The next key typed starts a new session.
   Timer {
     id: idleTimer
     interval: 60000
@@ -578,7 +580,10 @@ Item {
             if (root.waitingSession) root.cancelWait()
             root.forgetPreview()
             root.reset()
-            if (root.livePreview) previewTimer.restart()
+            if (!root.livePreview) return
+            // The one from before may have left while nothing was typed.
+            root.startSession()
+            previewTimer.restart()
           }
           Keys.onEscapePressed: root.dismiss()
           // A held key repeats. Only the press itself counts as Enter, so

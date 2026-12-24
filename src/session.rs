@@ -18,6 +18,9 @@
 //!
 //! It answers each `ask` with one of the events `makase ask` prints, and adds
 //! the request's `seq` so the box can drop an answer it no longer waits for.
+//! A request with a newer one already waiting behind it is not worked out. It
+//! gets `{"event":"skipped"}`.
+//!
 //! A session only plans. `makase apply` and `makase undo` stay processes of
 //! their own, because they must outlive the box.
 
@@ -173,6 +176,28 @@ impl<'a> Lines<'a> {
     }
 }
 
+impl Lines<'_> {
+    /// Whether another request has already come in behind the one just read.
+    fn newer(&mut self) -> bool {
+        let mut buf = [0u8; 4096];
+        while !self.ended && !self.held.contains(&b'\n') && self.held.len() <= MAX_LINE {
+            match self.input.read(&mut buf, Duration::ZERO) {
+                Got::Bytes(n) => self.held.extend_from_slice(&buf[..n]),
+                Got::Idle => return false,
+                Got::End => self.ended = true,
+            }
+        }
+        let line = self.held.split(|&b| b == b'\n').next().unwrap_or_default();
+        asks(line).is_some()
+    }
+}
+
+/// The number of a request, if the line is one.
+fn asks(line: &[u8]) -> Option<u64> {
+    let message: Value = serde_json::from_slice(line).ok()?;
+    (message["op"] == "ask" && message["text"].is_string()).then(|| message["seq"].as_u64())?
+}
+
 fn error(seq: Option<u64>, message: &str) -> Value {
     with_seq(json!({ "event": "error", "message": message }), seq)
 }
@@ -256,6 +281,10 @@ pub fn serve(input: &mut dyn Input, out: &mut dyn Write, idle: Duration, answer:
             Line::Idle | Line::End => return,
             Line::TooLong => error(None, "that request is too long"),
             Line::Text(line) if line.trim().is_empty() => continue,
+            // Typing goes on while a request is worked out. On a slow machine
+            // every version of the text would be answered in turn, and the
+            // one on screen last.
+            Line::Text(line) if asks(line.as_bytes()).is_some() && lines.newer() => with_seq(json!({ "event": "skipped" }), asks(line.as_bytes())),
             Line::Text(line) => match respond(&line, answer) {
                 Some(event) => event,
                 None => return,
@@ -434,7 +463,11 @@ mod tests {
     }
 
     impl Input for Script {
-        fn read(&mut self, buf: &mut [u8], _wait: Duration) -> Got {
+        fn read(&mut self, buf: &mut [u8], wait: Duration) -> Got {
+            // Each chunk comes a while after the one before it.
+            if wait.is_zero() {
+                return Got::Idle;
+            }
             match self.chunks.pop() {
                 Some(chunk) if chunk.len() > buf.len() => {
                     buf.copy_from_slice(&chunk[..buf.len()]);
@@ -484,13 +517,32 @@ mod tests {
     fn requests_split_or_joined_by_the_pipe_are_read_whole() {
         let both = format!("{}{}", ask(7, "one"), ask(8, "two"));
         let (events, asked) = session(Script::of(&[&both]));
-        assert_eq!(asked, ["one", "two"]);
-        assert_eq!((events[0]["seq"].as_u64(), events[1]["seq"].as_u64()), (Some(7), Some(8)));
+        assert_eq!(asked, ["two"], "the first was out of date before it was read");
+        assert_eq!(events[0], json!({ "event": "skipped", "seq": 7 }));
+        assert_eq!(events[1]["seq"], 8);
 
         let line = ask(9, "a request in three pieces");
         let (events, asked) = session(Script::of(&[&line[..5], &line[5..20], &line[20..]]));
         assert_eq!(asked, ["a request in three pieces"]);
         assert_eq!(events[0]["seq"], 9);
+    }
+
+    #[test]
+    fn only_the_newest_of_the_waiting_requests_is_worked_out() {
+        let burst: String = (1..=5).map(|n| ask(n, &format!("version {n}"))).collect();
+        let (events, asked) = session(Script::of(&[&burst, &ask(6, "later")]));
+        assert_eq!(asked, ["version 5", "later"]);
+        assert_eq!(events.len(), 6, "each still gets its one event");
+
+        // Only a request takes the place of a request.
+        let (_, asked) = session(Script::of(&[&format!("{}{}", ask(1, "one"), "{\"op\":\"quit\"}\n")]));
+        assert_eq!(asked, ["one"]);
+        let (_, asked) = session(Script::of(&[&format!("{}{}", ask(1, "one"), "{\"op\":\"ask\",\"seq\":2}\n")]));
+        assert_eq!(asked, ["one"]);
+        // Half a line is not one yet.
+        let two = ask(2, "two");
+        let (_, asked) = session(Script::of(&[&format!("{}{}", ask(1, "one"), &two[..9]), &two[9..]]));
+        assert_eq!(asked, ["one", "two"]);
     }
 
     #[test]

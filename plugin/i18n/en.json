@@ -11,7 +11,7 @@
   "found": "Where to look:",
   "found.menu": "Menu",
   "found.manual": "Manual",
-  "hint.apply": "Enter to apply, Esc to cancel",
+  "hint.apply": "Enter to apply, Esc to cancel.",
   "hint.confirm": "This one changes how your desktop behaves. Enter to go ahead, Esc to cancel.",
   "hint.doubt": "Enter to go ahead if this is right, Esc to cancel.",
   "hint.key": "Its key is %1.",

@@ -95,7 +95,9 @@ pub fn understand(typed: &str, model: &Model, lists: &Lists, grammar: &StaticGra
         return whole(actions, timing);
     }
     let sureness = timing.sureness;
-    let mut replies: Vec<(String, Option<(Vec<Action>, bool)>)> = Vec::new();
+    // Each part of the list, what it came to and whether that is unsure.
+    type Reply = Option<(Vec<Action>, bool)>;
+    let mut replies: Vec<(String, Reply)> = Vec::new();
     for part in parts {
         let reply = match one(&part) {
             Ok((_, actions, more)) => {
@@ -421,7 +423,13 @@ impl Desk<'_> {
                 if let Some(keys) = self.near.keys(self.sys).and_then(|keys| state::keys_for(&what, keys)) {
                     return Ok((answer(&keys), Timing::default()));
                 }
-                self.change(&what, &paths)
+                let (event, timing) = self.change(&what, &paths)?;
+                // Enter on a question should not lock the screen. With a key
+                // to name, the key is the answer.
+                Ok(match (event["summary"].as_str(), event["shortcut"].as_str()) {
+                    (Some(does), Some(keys)) => (answer(&format!("{does}: {keys}")), timing),
+                    _ => (event, timing),
+                })
             }
             Asked::What => {
                 let event = self.found(request, &paths, answer("Makase only answers questions about how this desktop is set."));
